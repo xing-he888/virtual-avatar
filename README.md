@@ -71,8 +71,10 @@ python demo_memory_flow.py
 重启即全局生效——当前用的是 Common Voice 公益语料的真人女声。
 
 语音条是内存合成、base64 直达前端的，音频零落盘；「发过语音」这件事只以
-一条摘要（`语音条 N″：内容`）写进记忆，所以刷新后语音条会退化成无音频的
-摘要条，但小星记得自己说过什么。语音模型收在项目内 `third_party/`（已 gitignore）：
+一条摘要（`语音条 N″[id]：内容`）写进记忆。近期语音音频在 Redis 回听缓存
+暂存（TTL 1 小时自动过期、清空对话联动清、Redis 不可用退回进程内存），所以
+刷新/重启后的死语音条凭摘要里的 id 自动复活可听；缓存没了才退化成摘要条，
+但小星记得自己说过什么。语音模型收在项目内 `third_party/`（已 gitignore）：
 
 ```bash
 pip install -r requirements-voice.txt        # torch/transformers 等推理依赖
@@ -101,7 +103,7 @@ dh/                   心智系统本体（六层，见 ARCHITECTURE.md）
 web/                  server.py（HTTP 薄层）+ chat_service.py（服务层）+ static/（前端）
 voice/                CosyVoice 封装 + 语气表（tone → instruct 指令）+ 情绪韵律后处理
 vision/               摄像头 → 多模态模型描述
-tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，8 套件 269 项断言）
+tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，8 套件 307 项断言）
 data/                 记忆库（运行时生成，已 gitignore）
 ```
 

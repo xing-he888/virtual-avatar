@@ -116,8 +116,8 @@ class ChatServer:
         self.settings_path = settings_path
         self.history = []          # 本页会话的消息（内存里，刷新不丢，重启丢）
         # 语音回听缓存：聊天语音的音频只过内存不落盘（设计纪律）。优先存
-        # Redis（本机常驻服务，TTL 24 小时，后端重启也不丢）——Redis 不可用
-        # 自动退回进程内存（重启即清）。惰性连接：用的时候才试。
+        # Redis（本机常驻服务，TTL 1 小时到期自动清，后端重启也不丢）——
+        # Redis 不可用自动退回进程内存（重启即清）。惰性连接：用的时候才试。
         self._voice_redis = None
         self._voice_mem = OrderedDict()
         self.idle_seconds = (config.IDLE_WANDER_S if idle_seconds is None
@@ -775,7 +775,7 @@ class ChatServer:
 
     def _cache_voice(self, voice, content):
         """聊天语音进回听缓存：分配 id（写进经历层摘要，刷新/重启后的死气泡
-        凭它复活）。优先 Redis（TTL 24h），不可用退回进程内存（挤最老）。"""
+        凭它复活）。优先 Redis（TTL 1h），不可用退回进程内存（挤最老）。"""
         vid = uuid.uuid4().hex[:8]
         voice["id"] = vid
         payload = json.dumps(dict(data=voice["data"], seconds=voice["seconds"],

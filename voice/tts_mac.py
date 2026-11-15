@@ -219,31 +219,34 @@ class TTS:
 
     # ------------------------------------------------ 用户克隆音色（零样本）
     # CosyVoice3 的 zero-shot 克隆：给一段 5~15s 参考音频 + 它的逐字文字稿，
-    # add_zero_shot_spk 把音色编码成新槽；九个语气槽再从它派生（同
-    # _register_tone_slots 的手法：flow 侧音色不变，只换 prompt_text 的指令
-    # token）。热切换——不重载模型，下一次合成即用新音色。
+    # add_zero_shot_spk 把音色编码成 custom 槽。热切换——不重载模型，
+    # 下一次合成即用新音色。克隆音色的所有语气都走这一个槽（见 _inference）。
     def use_reference(self, prompt_text, wav_path):
         """注册用户参考音色并启用。失败抛异常由调用方兜底（保持原音色）。
         每次调用都强制重编——换参考=换音色，槽已存在时跳过会让第二次
         换音静默失效（实测踩过）。"""
         fe = self.model.frontend
         self.model.add_zero_shot_spk(prompt_text, wav_path, "custom")
-        proto = dict(fe.spk2info["custom"])
-        proto.pop("text", None)
-        proto.pop("text_len", None)
-        for name in tone_mod.TONE_LIB:
-            info = dict(proto)
-            body = tone_mod.instruct(name) or "You are a helpful assistant. <|endofprompt|>"
-            tok, tok_len = fe._extract_text_token(body)
-            info["prompt_text"], info["prompt_text_len"] = tok, tok_len
-            fe.spk2info["ctone_" + name] = info
         self._timbre = "custom"
+        # 语速归一：zero-shot 会连参考音的说话节奏一起克隆——参考朗读者偏慢
+        # （如 Common Voice 的百科朗读腔 ~4.8 字/秒），合成就会整体偏慢。
+        # 这里按「参考音实际语速 → 自然对话语速 5.5 字/秒」自动补偿，
+        # 对任何参考音自适应（快的参考补偿 <1，慢的 >1），钳在 1.0~1.35。
+        try:
+            import soundfile as _sf
+            info = _sf.info(wav_path)
+            chars = len([c for c in prompt_text if '\u4e00' <= c <= '\u9fff'])
+            ref_rate = chars / max(info.duration, 0.5)
+            self._custom_speed = float(min(1.35, max(1.0, 5.5 / max(ref_rate, 0.5))))
+        except Exception:                    # noqa: BLE001
+            self._custom_speed = 1.0
         # 注册后立即预热一次新音色：把可能的首合成空生成在这里消耗掉
         try:
             self._synth("好。", tone="neutral")
         except Exception as exc:             # noqa: BLE001
             print(f"      [新音色预热失败（下次合成重试）: {exc}]")
-        print("      [音色已切换：用户克隆（参考文字稿 %d 字）]" % len(prompt_text))
+        print("      [音色已切换：用户克隆（参考文字稿 %d 字，语速补偿 ×%.2f）]"
+              % (len(prompt_text), self._custom_speed))
 
     def use_default(self):
         """切回自带音色。克隆槽留在内存里（再启用零成本，文件删了才真没了）。"""
@@ -271,6 +274,11 @@ class TTS:
         import numpy as np
         name = tone_mod.normalize(tone)
         rate, pitch, energy = tone_mod.combine(name, rate, pitch, energy)
+        if self._timbre == "custom":
+            # 克隆音色跳过音高移位：librosa 相位声码器在小幅移调（~1 半音）
+            # 时有金属感/电音伪影（用户实测），音色纯净优先——情绪的音高
+            # 表现牺牲，rate/energy 保留
+            pitch = 1.0
         chunks = []
         for piece in self._inference(text, name, rate):
             chunks.append(piece["tts_speech"].squeeze(0).cpu().numpy())
@@ -280,18 +288,18 @@ class TTS:
                              pitch=pitch, energy=energy)
 
     def _inference(self, text, tone_name, speed):
-        """按 tone 选音色槽：neutral 走 zero_shot（音色最贴参考音频），
-        其余走 instruct2 + 该语气的槽。instruct2 的 prompt_wav 参数在
-        命中 spk2info 时不会被读，所以照样传。custom_* 槽是用户克隆
-        音色的同名结构（见 use_reference）。"""
+        """按 tone 选推理通道。
+
+        自带音色：neutral 走 zero_shot，其余走 instruct2 + 预注册语气槽
+        （instruct 真正改 F0/语速/停顿，语气实测远胜整体变速）。
+
+        用户克隆音色：**一律 zero_shot 直出**——instruct2 的指令在克隆音色
+        上会把音色带偏（用户实测：聊天语音不像所选音色），音色保真优先；
+        情绪改由 combine 的 rate/pitch/energy 韵律微调承载（幅度克制）。"""
         if self._timbre == "custom":
-            if tone_name == "neutral":
-                return self.model.inference_zero_shot(
-                    text, "", "", zero_shot_spk_id="custom",
-                    stream=False, speed=speed)
-            return self.model.inference_instruct2(
-                text, "", "", zero_shot_spk_id="ctone_" + tone_name,
-                stream=False, speed=speed)
+            return self.model.inference_zero_shot(
+                text, "", "", zero_shot_spk_id="custom",
+                stream=False, speed=min(1.8, speed * getattr(self, "_custom_speed", 1.0)))
         if tone_name == "neutral":
             return self.model.inference_zero_shot(
                 text, "", "", zero_shot_spk_id="default",

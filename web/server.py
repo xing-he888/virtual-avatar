@@ -18,6 +18,8 @@
     POST /api/settings/test         用一条 1-token 请求验证连通
     POST /api/avatar                用户换头像（canvas 重编码的 JPEG dataURL；
                                     落 data/avatar.jpg，不进 git）
+    POST /api/voice/ref             用户克隆音色：参考 wav + 逐字文字稿
+                                    （落 data/voice_ref.wav，不进 git）或 {on:0/1} 切换
     GET  /api/camera/poll           前端长轮询：小星想看一眼时立即返回请求
     POST /api/camera/frame          前端回传抓到的摄像头帧（内存直达，不落盘）
     POST /api/shutdown              优雅关闭（WAL 合并 + 线程退出）
@@ -52,7 +54,7 @@ STATIC = os.path.join(HERE, "static")
 POST_ONLY = frozenset(("/api/chat", "/api/settings/test", "/api/correct",
                        "/api/forget", "/api/shutdown",
                        "/api/speak", "/api/clear_chat", "/api/ui",
-                       "/api/avatar"))
+                       "/api/avatar", "/api/voice/ref"))
 
 
 def make_handler(app, httpd=None):
@@ -243,6 +245,10 @@ def make_handler(app, httpd=None):
                                             payload.get("data"),
                                             err=payload.get("err"),
                                             lum=payload.get("lum")))
+            elif route == "/api/voice/ref":
+                # 用户克隆音色：{data: wav dataURL, transcript} 或 {on:0/1}，
+                # 校验/落盘/热切换在 set_voice_ref 里（LLM 无此工具，纯用户动作）
+                self._json(app.set_voice_ref(payload))
             else:
                 self._json(dict(error="not found"), 404)
 

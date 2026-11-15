@@ -96,6 +96,13 @@
 按钮，用户正常说话即可，模型判断此刻发语音更应景时才调用 send_voice。
 前端只负责播放语音条（点开听，刷新后退化成无音频的摘要条）。
 
+🎙 音色定制（用户动作，LLM 无此工具）：
+  设置弹窗录/传 5~25s 参考音 + 逐字文字稿 → POST /api/voice/ref
+       └→ data/voice_ref.wav（本地不进 git）+ 文字稿进 meta
+            → tts_mac.use_reference()：add_zero_shot_spk 注册 custom 槽，
+              九个语气槽从它派生（ctone_*）——热切换，不重载模型
+  参考音不删就无法「彻底忘掉」这个音色；切回默认走 {on:0}，槽留内存零成本再启用。
+
 👁 看一眼（take_a_look，同样是模型的决定）：
   慢路径 langgraph 工具循环 → 模型调 take_a_look{question}
        └→ 挂出看请求（内存槽 + Event）→ 页面常驻的 /api/camera/poll

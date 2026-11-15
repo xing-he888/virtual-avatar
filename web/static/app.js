@@ -476,6 +476,7 @@ async function openSettings() {
   $("setModel").value = s.model || "";
   $("testResult").textContent = "";
   $("mask").hidden = false;
+  openVoiceRefState();     // 音色区状态（当前用默认还是克隆）
 }
 
 async function saveSettings() {
@@ -1008,3 +1009,150 @@ async function cameraLoop() {
   workerSleep(300).then(cameraLoop);      // Worker 计时：后台窗口也不节流
 }
 cameraLoop();
+
+// ---------- 音色克隆（用户动作：录/传参考音 + 逐字文字稿 -> zero-shot 克隆）----------
+// 与换头像同一纪律：上传是用户动作，小星没有改音色的工具。前端把录音统一
+// 编码成 WAV（16 位 PCM 单声道）再上传——服务端只认 wav（CosyVoice 读盘格式）。
+let vRefWav = null;                    // 待保存的 wav dataURL（录/传后暂存）
+let vRefRecorder = null, vRefStream = null, vRefTimer = null, vRefChunks = [];
+
+function encodeWav(buffer) {           // AudioBuffer -> 16bit PCM 单声道 wav dataURL
+  const n = buffer.length, nCh = buffer.numberOfChannels;
+  const mono = new Float32Array(n);
+  for (let c = 0; c < nCh; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < n; i++) mono[i] += d[i] / nCh;
+  }
+  const sr = buffer.sampleRate;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); ws(8, "WAVE");
+  ws(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+  v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ws(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const s = Math.max(-1, Math.min(1, mono[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return "data:audio/wav;base64," + btoa(bin);
+}
+
+async function blobToWav(blob) {       // 录音/上传产物解码 -> {data, seconds}
+  const ab = await blob.arrayBuffer();
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    const buf = await ac.decodeAudioData(ab);
+    return { data: encodeWav(buf), seconds: Math.round(buf.duration) };
+  } finally { ac.close(); }
+}
+
+function vRefNote(msg, ok) {
+  const el = $("vRefResult");
+  el.textContent = msg;
+  el.className = "test-result " + (ok ? "ok" : "bad");
+}
+
+async function openVoiceRefState() {
+  try {
+    const s = await (await fetch("/api/state")).json();
+    const vr = s.voice_ref || {};
+    $("vRefState").textContent = vr.on
+      ? "当前音色：自定义克隆（参考：「" + (vr.transcript || "…") + "」）"
+      : "当前音色：模型自带";
+  } catch (e) { /* 服务没起 */ }
+}
+
+$("btnVRefRec").addEventListener("click", async () => {
+  if (vRefRecorder && vRefRecorder.state === "recording") { vRefRecorder.stop(); return; }
+  try {
+    vRefStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) { vRefNote("✗ 麦克风打不开（" + (e.name || "未授权") + "）", false); return; }
+  vRefChunks = [];
+  vRefRecorder = new MediaRecorder(vRefStream);
+  vRefRecorder.ondataavailable = (e) => vRefChunks.push(e.data);
+  vRefRecorder.onstop = async () => {
+    vRefStream.getTracks().forEach((t) => t.stop());
+    clearInterval(vRefTimer);
+    $("btnVRefRec").textContent = "🎙 录 5~15 秒参考音";
+    try {
+      const w = await blobToWav(new Blob(vRefChunks));
+      vRefWav = w.data;
+      vRefNote("✓ 录了 " + w.seconds + " 秒——逐字填好文字稿，点「保存并启用」", true);
+    } catch (e) { vRefNote("✗ 录音解码失败：" + e.message, false); }
+  };
+  vRefRecorder.start();
+  $("btnVRefRec").textContent = "⏹ 停止录音";
+  let sec = 0;
+  clearInterval(vRefTimer);
+  vRefTimer = setInterval(() => {       // 20 秒上限：够录又不许拖成长篇
+    if (++sec >= 20 && vRefRecorder && vRefRecorder.state === "recording") vRefRecorder.stop();
+  }, 1000);
+});
+
+$("fileVRef").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  try {
+    const w = await blobToWav(f);
+    vRefWav = w.data;
+    vRefNote("✓ 读到 " + w.seconds + " 秒音频——逐字填好文字稿，点「保存并启用」", true);
+  } catch (err) { vRefNote("✗ 这个音频解不开（" + err.message + "）", false); }
+});
+
+$("btnVRefSave").addEventListener("click", async () => {
+  const transcript = $("vRefText").value.trim();
+  if (!vRefWav) { vRefNote("先录音或上传一段参考音", false); return; }
+  if (!transcript) { vRefNote("文字稿要逐字填——克隆得知道这段音频说了什么", false); return; }
+  vRefNote("保存中…", true);
+  try {
+    const s = await (await fetch("/api/voice/ref", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data: vRefWav, transcript }),
+    })).json();
+    if (!s.ok) {
+      const why = { transcript: "文字稿缺了（1~120 字）",
+                    "bad-format": "只收 WAV（前端编码出了岔子）",
+                    "too-large": "音频太大（上限 8MB）",
+                    "bad-audio": "音频解不开",
+                    "bad-duration": "时长要在 3~25 秒" }[s.error] || s.error;
+      vRefNote("✗ " + why, false);
+      return;
+    }
+    vRefNote("✓ 已启用——小星现在的声音来自你的参考音", true);
+    openVoiceRefState();
+  } catch (e) { vRefNote("✗ 网络异常：" + e.message, false); }
+});
+
+$("btnVRefTry").addEventListener("click", async () => {
+  vRefNote("合成中（本地模型要几秒）…", true);
+  try {
+    const s = await (await fetch("/api/speak", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "你好，我是小星，这是我现在的声音。" }),
+    })).json();
+    if (s.error) { vRefNote("✗ " + (s.message || s.error), false); return; }
+    if (!_audioEl) unlockAudio();
+    _audioEl.src = s.voice.data;
+    _audioEl.play().catch(() => vRefNote("浏览器拦了播放——再点一次", false));
+    vRefNote("✓ 试听播放中", true);
+  } catch (e) { vRefNote("✗ 网络异常：" + e.message, false); }
+});
+
+$("btnVRefReset").addEventListener("click", async () => {
+  try {
+    const s = await (await fetch("/api/voice/ref", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ on: 0 }),
+    })).json();
+    vRefNote(s.ok ? "✓ 已切回模型自带音色（参考音还留着，可再启用）"
+                  : "✗ " + (s.error || "失败"), s.ok);
+    openVoiceRefState();
+  } catch (e) { vRefNote("✗ 网络异常：" + e.message, false); }
+});

@@ -185,10 +185,40 @@ class TTS:
         # 每个语气一个槽——instruct2 的指令只在 prompt_text（LLM 侧）起作用，
         # 音色/flow 那半边完全相同，所以九个槽共用同一份参考音频编码。
         _register_tone_slots(self.model)
+        self._timbre = "default"   # default=自带参考音色 | custom=用户克隆音色
 
         self._interrupt = threading.Event()   # 打断标志：说话途中随时可以叫停
         print(f"模型就绪（设备={self.device} fp16={fp16} "
               f"语气槽 {len(tone_mod.TONE_LIB)} 个）")
+
+    # ------------------------------------------------ 用户克隆音色（零样本）
+    # CosyVoice3 的 zero-shot 克隆：给一段 5~15s 参考音频 + 它的逐字文字稿，
+    # add_zero_shot_spk 把音色编码成新槽；九个语气槽再从它派生（同
+    # _register_tone_slots 的手法：flow 侧音色不变，只换 prompt_text 的指令
+    # token）。热切换——不重载模型，下一次合成即用新音色。
+    def use_reference(self, prompt_text, wav_path):
+        """注册用户参考音色并启用。失败抛异常由调用方兜底（保持原音色）。"""
+        fe = self.model.frontend
+        if "custom" not in fe.spk2info:
+            self.model.add_zero_shot_spk(prompt_text, wav_path, "custom")
+        proto = dict(fe.spk2info["custom"])
+        proto.pop("text", None)
+        proto.pop("text_len", None)
+        for name in tone_mod.TONE_LIB:
+            sid = "ctone_" + name
+            if sid in fe.spk2info:
+                continue
+            info = dict(proto)
+            body = tone_mod.instruct(name) or "You are a helpful assistant. <|endofprompt|>"
+            tok, tok_len = fe._extract_text_token(body)
+            info["prompt_text"], info["prompt_text_len"] = tok, tok_len
+            fe.spk2info[sid] = info
+        self._timbre = "custom"
+        print("      [音色已切换：用户克隆（参考文字稿 %d 字）]" % len(prompt_text))
+
+    def use_default(self):
+        """切回自带音色。克隆槽留在内存里（再启用零成本，文件删了才真没了）。"""
+        self._timbre = "default"
 
     def speak(self, text, out_path="output.wav", rate=1.0, pitch=1.0, energy=1.0,
               tone="neutral"):
@@ -221,9 +251,18 @@ class TTS:
                              pitch=pitch, energy=energy)
 
     def _inference(self, text, tone_name, speed):
-        """按 tone 选音色槽：neutral 走原来的 zero_shot（音色最贴参考音频），
+        """按 tone 选音色槽：neutral 走 zero_shot（音色最贴参考音频），
         其余走 instruct2 + 该语气的槽。instruct2 的 prompt_wav 参数在
-        命中 spk2info 时不会被读，所以照样传 PROMPT_WAV。"""
+        命中 spk2info 时不会被读，所以照样传。custom_* 槽是用户克隆
+        音色的同名结构（见 use_reference）。"""
+        if self._timbre == "custom":
+            if tone_name == "neutral":
+                return self.model.inference_zero_shot(
+                    text, "", "", zero_shot_spk_id="custom",
+                    stream=False, speed=speed)
+            return self.model.inference_instruct2(
+                text, "", "", zero_shot_spk_id="ctone_" + tone_name,
+                stream=False, speed=speed)
         if tone_name == "neutral":
             return self.model.inference_zero_shot(
                 text, "", "", zero_shot_spk_id="default",

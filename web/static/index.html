@@ -117,6 +117,22 @@
     <label>模型
       <input id="setModel" type="text" placeholder="deepseek-v4.1-flash">
     </label>
+    <h3 class="set-sub">音色</h3>
+    <p class="hint" id="vRefState">当前音色：…</p>
+    <div class="vref-row">
+      <button id="btnVRefRec" class="ghost">🎙 录 5~15 秒参考音</button>
+      <label class="ghost vref-file">上传音频<input type="file" id="fileVRef" accept="audio/*" hidden></label>
+    </div>
+    <input id="vRefText" type="text" maxlength="120"
+           placeholder="这段录音说的什么（逐字写，克隆必须）">
+    <div class="modal-actions">
+      <button id="btnVRefSave" class="ghost">保存并启用</button>
+      <button id="btnVRefTry" class="ghost">试听</button>
+      <button id="btnVRefReset" class="ghost">恢复默认音色</button>
+      <span id="vRefResult" class="test-result"></span>
+    </div>
+    <p class="hint">录一段 5~15 秒清晰人声（就录上面写的这句话），小星会用它克隆出自己的声音。
+       参考音存在本机 <code>data/voice_ref.wav</code>，不进 git。</p>
     <p class="hint">Key 只保存在本机 <code>web/api_settings.local.json</code>（已进 .gitignore，不进 git、不上传）。
        也可以直接放 <code>.env</code> 的 <code>ALIYUN_APIKEY</code>。</p>
     <div class="modal-actions">

@@ -184,5 +184,69 @@ finally:
     _vlook.describe_image = _orig
 app.CAM_LOOK_TIMEOUT_S = 8.0
 
+# ---------------------------------------------------------------- 8 音色克隆
+# 用户录/传参考音 + 逐字文字稿 -> zero-shot 克隆成小星的音色。这里验服务层
+# 协议（校验/落盘/热切换接线），不加载真模型——热应用打在注入的 stub 上。
+print("\n[8] 用户克隆音色：校验 / 原子落盘 / 热切换 / 开关持久")
+import io as _io  # noqa: E402
+
+import numpy as _np  # noqa: E402
+import soundfile as _sf  # noqa: E402
+
+
+def _wav_durl(seconds):
+    sr = 16000
+    y = (_np.sin(2 * _np.pi * 220 * _np.linspace(0, seconds, int(sr * seconds)))
+         * 0.3).astype("float32")
+    buf = _io.BytesIO()
+    _sf.write(buf, y, sr, format="WAV")
+    return "data:audio/wav;base64," + _b64.b64encode(buf.getvalue()).decode()
+
+
+class _StubTTS:
+    def __init__(self):
+        self.ref = None
+        self.defaulted = False
+
+    def use_reference(self, prompt_text, wav_path):
+        self.ref = (prompt_text, wav_path)
+
+    def use_default(self):
+        self.defaulted = True
+
+
+ok(app.set_voice_ref({"data": _wav_durl(1), "transcript": "太短"})["error"]
+   == "bad-duration", "时长 <3s 拒（克隆不像）")
+ok(app.set_voice_ref({"data": "data:audio/wav;base64,AAAA", "transcript": "x"})["error"]
+   == "bad-format", "非 WAV dataURL 拒")
+ok(app.set_voice_ref({"data": _wav_durl(5)})["error"] == "transcript",
+   "没有逐字文字稿拒（克隆协议必须）")
+
+stub = _StubTTS()
+import time as _time  # noqa: E402
+# 后台 TTS 加载线程（__init__ 拉起）完成时会覆写 _tts——先等它尘埃落定
+# （ready/failed 都算），再注入 stub，热切换接线才是确定性断言
+for _ in range(180):
+    if app._tts_state in ("ready", "failed"):
+        break
+    _time.sleep(0.5)
+app._tts, app._tts_state = stub, "ready"          # 注入：验热切换接线
+r = app.set_voice_ref({"data": _wav_durl(5), "transcript": "今天天气不错"})
+ok(r == {"ok": True, "on": 1}, "合法参考音收下并启用")
+ok(os.path.isfile(app.voice_ref_path()), "参考音落在库旁 voice_ref.wav（不进 git）")
+ok(app.voice_ref_meta() == {"on": 1, "transcript": "今天天气不错"}, "文字稿进 meta")
+pt, wp = stub.ref
+ok(pt.endswith("今天天气不错") and pt.startswith("You are a helpful assistant."),
+   "克隆提示词 = 模板头 + 逐字文字稿", (pt or "")[:50])
+ok(wp == app.voice_ref_path(), "热切换用的就是落盘那份参考音")
+
+ok(app.set_voice_ref({"on": 0}) == {"ok": True, "on": 0}, "切回默认")
+ok(stub.defaulted is True and app.voice_ref_meta()["on"] == 0, "默认音色热切换 + 开关持久")
+ok(app.set_voice_ref({"on": 1}) == {"ok": True, "on": 1}, "参考音还在：一键再启用")
+ok(app.set_voice_ref({"on": 1, "data": "junk"})["error"] == "transcript",
+   "带 data 就走上传路径（脏数据被正常拒，不静默当开关）")
+ok(app.state()["voice_ref"]["on"] == 1, "/api/state 带音色状态（前端设置区读它）")
+app._tts, app._tts_state = None, "untried"        # 还原：别让 stub 泄进别的用例
+
 app.shutdown()
 print("\n全部通过：%d 项断言" % PASS)

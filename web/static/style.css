@@ -366,3 +366,9 @@ body {
 }
 @keyframes cam-fade { 0%, 82% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
 .cam-toast[hidden] { display: none; }   /* 硬约定：写了 display 的盒子自带 [hidden] 规则 */
+
+/* 设置弹窗·音色区 */
+.set-sub { font-size: 13px; margin: 14px 0 4px; color: var(--dim); }
+.vref-row { display: flex; gap: 8px; margin: 6px 0; }
+.vref-file { cursor: pointer; }
+#vRefText { width: 100%; box-sizing: border-box; }

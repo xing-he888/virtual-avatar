@@ -360,6 +360,103 @@ class ChatServer:
         self.set_ui({"avatar_img": 1})     # 开关持久化（自带锁与 commit）
         return {"ok": True}
 
+    # ------------------------------------------------ 用户克隆音色（zero-shot）
+    # CosyVoice3 支持零样本克隆：一段 5~15s 参考音频 + 它的逐字文字稿 ->
+    # add_zero_shot_spk 编码成新音色槽，九个语气槽从它派生（tts_mac 的
+    # use_reference）。参考音落 data/voice_ref.wav（本地文件不进 git），
+    # 文字稿进 meta（克隆协议必须知道音频说了什么）。帧纪律同头像：
+    # 上传是用户动作，LLM 没有任何能改音色的工具。
+    VOICE_REF_HEADER = "You are a helpful assistant.<|endofprompt|>"  # 与 tts_mac.PROMPT_TEXT 同模板
+    VOICE_REF_MAX_BYTES = 8 * 1024 * 1024
+    VOICE_REF_DATAURL_RE = re.compile(r"data:audio/wav;base64,([A-Za-z0-9+/=]+)\Z", re.S)
+
+    def voice_ref_path(self):
+        """参考音位置：记忆库旁边（data/voice_ref.wav）。"""
+        return os.path.join(os.path.dirname(os.path.abspath(self.store_path)),
+                            "voice_ref.wav")
+
+    def voice_ref_meta(self):
+        raw = self.dh.store.get_meta("voice_ref")
+        try:
+            m = json.loads(raw or "{}")
+        except ValueError:
+            m = {}
+        return {"on": 1 if m.get("on") else 0,
+                "transcript": str(m.get("transcript") or "")}
+
+    def set_voice_ref(self, payload):
+        """保存/启用/停用用户克隆音色。三种用法：
+        {data, transcript} 上传并启用；{on:0} 切回默认（文件保留）；
+        {on:1} 重新启用（文件还在时零成本）。失败时现有文件一字节不动。"""
+        meta = self.voice_ref_meta()
+        if "on" in payload and not payload.get("data"):
+            want = 1 if payload["on"] else 0
+            if want and not os.path.isfile(self.voice_ref_path()):
+                return {"ok": False, "error": "no-reference"}
+            with self.dh.store.lock:
+                self.dh.store.set_meta("voice_ref", json.dumps(
+                    dict(meta, on=want), ensure_ascii=False))
+                self.dh.store.commit()
+            self._apply_voice_ref()
+            return {"ok": True, "on": want}
+        transcript = str(payload.get("transcript") or "").strip()
+        if not (1 <= len(transcript) <= 120):
+            return {"ok": False, "error": "transcript"}    # 克隆必须知道音频说了什么
+        m = self.VOICE_REF_DATAURL_RE.fullmatch(str(payload.get("data") or ""))
+        if not m:
+            return {"ok": False, "error": "bad-format"}    # 前端统一编码成 wav
+        try:
+            raw = base64.b64decode(m.group(1))
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "bad-format"}
+        if not raw.startswith(b"RIFF"):
+            return {"ok": False, "error": "bad-format"}    # 真 wav 才收（魔数）
+        if len(raw) > self.VOICE_REF_MAX_BYTES:
+            return {"ok": False, "error": "too-large"}
+        try:
+            import io as _io
+            import soundfile as _sf
+            info = _sf.info(_io.BytesIO(raw))
+        except Exception:                                  # noqa: BLE001
+            return {"ok": False, "error": "bad-audio"}
+        if not (3.0 <= info.duration <= 25.0):
+            return {"ok": False, "error": "bad-duration"}  # 太短克隆不像，太长无益
+        path = self.voice_ref_path()
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, path)          # 原子替换：写一半断电也不留半个音色
+        except OSError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return {"ok": False, "error": "io-error:%s" % exc}
+        with self.dh.store.lock:
+            self.dh.store.set_meta("voice_ref", json.dumps(
+                {"on": 1, "transcript": transcript}, ensure_ascii=False))
+            self.dh.store.commit()
+        self._apply_voice_ref()
+        return {"ok": True, "on": 1}
+
+    def _apply_voice_ref(self):
+        """把 meta 里的音色决定应用到已加载的 TTS（没加载就等加载时应用）。
+        失败保持默认音色并打印——绝不让音色问题挡住说话。"""
+        meta = self.voice_ref_meta()       # 先读 meta（store.lock），再碰 _tts_lock
+        with self._tts_lock:
+            tts = self._tts if self._tts_state == "ready" else None
+        if tts is None or not hasattr(tts, "use_reference"):
+            return                         # Windows 版 tts.py 没有克隆口，跳过
+        try:
+            if meta["on"]:
+                tts.use_reference(self.VOICE_REF_HEADER + meta["transcript"],
+                                  self.voice_ref_path())
+            else:
+                tts.use_default()
+        except Exception as exc:           # noqa: BLE001
+            print("      [音色应用失败，保持默认：%s]" % str(exc)[:120])
+
     # ------------------------------------------------ 对话主流程
     # ------------------------------------------------ 微信式语音条
     # 语音是模型手里的「工具」：在 langgraph 工具循环里由模型自己决定
@@ -1512,6 +1609,7 @@ class ChatServer:
                     llm=self.llm.masked(),
                     tts=self.tts_state(),
                     ui=self.ui_config(),
+                    voice_ref=self.voice_ref_meta(),
                     n_facts=n_active,
                     n_obs=dh.store.obs_count())
 
@@ -1638,6 +1736,14 @@ class ChatServer:
                 from voice import get_tts_class
                 self._tts = get_tts_class()()   # Windows/macOS 自动分派
                 self._tts_state = "ready"
+                meta = self.voice_ref_meta()    # 加载完成：应用用户克隆音色（若有）
+                if meta["on"] and hasattr(self._tts, "use_reference"):
+                    try:
+                        self._tts.use_reference(
+                            self.VOICE_REF_HEADER + meta["transcript"],
+                            self.voice_ref_path())
+                    except Exception as exc:         # noqa: BLE001
+                        print("      [音色应用失败，保持默认：%s]" % str(exc)[:120])
                 return self._tts
             except Exception as exc:                 # noqa: BLE001
                 self._tts_error = str(exc)[:200]

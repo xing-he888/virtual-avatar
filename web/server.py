@@ -227,6 +227,11 @@ def make_handler(app, httpd=None):
                                          tone=(payload.get("tone") or "neutral")))
                 except ValueError:
                     self._json(dict(error="bad params"), 400)
+                except Exception as exc:       # noqa: BLE001
+                    # 合成失败（个别参考音空生成等）不能炸 HTTP 连接——
+                    # 前端语音条对 error 有兜底渲染
+                    self._json(dict(error="tts-synth-failed",
+                                    message=str(exc)[:200]))
             elif route == "/api/clear_chat":
                 # 只清窗口视图；经历/记忆/识海一律不动
                 self._json(app.clear_chat())

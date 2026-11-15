@@ -44,10 +44,27 @@ from voice import tone as tone_mod          # 语气 -> instruct 指令 + 微调
 MODEL_DIR = os.path.join(
     COSYVOICE_DIR, "pretrained_models",
     os.environ.get("VOICE_MODEL_NAME", "Fun-CosyVoice3-0.5B"))
-PROMPT_WAV = os.path.join(COSYVOICE_DIR, "asset", "zero_shot_prompt.wav")  # 音色参考音频
 
-# CosyVoice3 要求带这个前缀，不能少（模型协议，不是路径）
-PROMPT_TEXT = "You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。"
+# 音色参考音频的选取顺序（首个命中者生效）：
+#   1. 环境变量 VOICE_PROMPT_WAV / VOICE_PROMPT_TEXT（显式指定）
+#   2. data/voice_default.wav + data/voice_default.wav.txt（用户放的「更好的默认
+#      音色」——官方 qwenaudio.github.io 演示页的开心风女声，文字稿同句。
+#      放 data/ 是刻意的：第三方录音不进 git，删掉这两个文件即回到出厂音色）
+#   3. third_party/CosyVoice/asset/zero_shot_prompt.wav（仓库出厂参考）
+_PROMPT_HEADER = "You are a helpful assistant.<|endofprompt|>"
+_USER_WAV = os.path.join(_PROJECT_ROOT, "data", "voice_default.wav")
+_USER_TXT = _USER_WAV + ".txt"
+if os.environ.get("VOICE_PROMPT_WAV"):
+    PROMPT_WAV = os.environ["VOICE_PROMPT_WAV"]
+    PROMPT_TEXT = (_PROMPT_HEADER
+                   + os.environ.get("VOICE_PROMPT_TEXT", "希望你以后能够做的比我还好呦。"))
+elif os.path.isfile(_USER_WAV) and os.path.isfile(_USER_TXT):
+    PROMPT_WAV = _USER_WAV
+    with open(_USER_TXT, encoding="utf-8") as _f:
+        PROMPT_TEXT = _PROMPT_HEADER + _f.read().strip()
+else:
+    PROMPT_WAV = os.path.join(COSYVOICE_DIR, "asset", "zero_shot_prompt.wav")  # 音色参考音频
+    PROMPT_TEXT = _PROMPT_HEADER + "希望你以后能够做的比我还好呦。"
 
 
 def model_ready():
@@ -187,6 +204,15 @@ class TTS:
         _register_tone_slots(self.model)
         self._timbre = "default"   # default=自带参考音色 | custom=用户克隆音色
 
+        # 预热：MPS 首次推理有惰性初始化——实测加载后头一两次「注册新音色 +
+        # 合成」会产出空音频甚至内核报错，先烧一遍合成把管线焐热，之后
+        # 用户换参考音才稳定
+        try:
+            self._synth("你好。", tone="neutral")
+            print("      [语音管线预热完成]")
+        except Exception as exc:             # noqa: BLE001
+            print(f"      [预热失败（不影响后续使用）: {exc}]")
+
         self._interrupt = threading.Event()   # 打断标志：说话途中随时可以叫停
         print(f"模型就绪（设备={self.device} fp16={fp16} "
               f"语气槽 {len(tone_mod.TONE_LIB)} 个）")
@@ -197,23 +223,26 @@ class TTS:
     # _register_tone_slots 的手法：flow 侧音色不变，只换 prompt_text 的指令
     # token）。热切换——不重载模型，下一次合成即用新音色。
     def use_reference(self, prompt_text, wav_path):
-        """注册用户参考音色并启用。失败抛异常由调用方兜底（保持原音色）。"""
+        """注册用户参考音色并启用。失败抛异常由调用方兜底（保持原音色）。
+        每次调用都强制重编——换参考=换音色，槽已存在时跳过会让第二次
+        换音静默失效（实测踩过）。"""
         fe = self.model.frontend
-        if "custom" not in fe.spk2info:
-            self.model.add_zero_shot_spk(prompt_text, wav_path, "custom")
+        self.model.add_zero_shot_spk(prompt_text, wav_path, "custom")
         proto = dict(fe.spk2info["custom"])
         proto.pop("text", None)
         proto.pop("text_len", None)
         for name in tone_mod.TONE_LIB:
-            sid = "ctone_" + name
-            if sid in fe.spk2info:
-                continue
             info = dict(proto)
             body = tone_mod.instruct(name) or "You are a helpful assistant. <|endofprompt|>"
             tok, tok_len = fe._extract_text_token(body)
             info["prompt_text"], info["prompt_text_len"] = tok, tok_len
-            fe.spk2info[sid] = info
+            fe.spk2info["ctone_" + name] = info
         self._timbre = "custom"
+        # 注册后立即预热一次新音色：把可能的首合成空生成在这里消耗掉
+        try:
+            self._synth("好。", tone="neutral")
+        except Exception as exc:             # noqa: BLE001
+            print(f"      [新音色预热失败（下次合成重试）: {exc}]")
         print("      [音色已切换：用户克隆（参考文字稿 %d 字）]" % len(prompt_text))
 
     def use_default(self):

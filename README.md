@@ -106,7 +106,8 @@ web/                  server.py（HTTP 薄层）+ chat_service.py（服务层）
 voice/                CosyVoice 封装 + 语气表（tone → instruct 指令）+ 情绪韵律后处理
 vision/               摄像头 → 多模态模型描述
 tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，9 套件 387 项断言）
-data/                 记忆库（运行时生成，已 gitignore）
+data/                 记忆库（运行时生成，已 gitignore）；access.log/desktop.log
+                      是诊断仪的留痕（页面刷新/渲染崩溃），只记诊断事件可随时删
 ```
 
 ## 已知保留项（裁决过、暂不实现）

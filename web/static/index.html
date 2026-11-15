@@ -10,7 +10,15 @@
 <main class="wrap">
   <header class="topbar">
     <div class="who">
-      <div class="avatar" id="avatar">🙂</div>
+      <div class="avatar-wrap">
+        <div class="avatar" id="avatar">🙂</div>
+        <button class="avatar-edit" id="btnAvatar" title="换头像（选一张本地图，随时可换）" aria-label="换头像">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 8.5h2.8L8.2 6h7.6l1.4 2.5H20a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9.5a1 1 0 0 1 1-1z"/>
+            <circle cx="12" cy="13.8" r="3.1"/>
+          </svg>
+        </button>
+      </div>
       <div class="who-text">
         <div class="name">小星 <span class="state-chip" id="moodLabel">心情：平静</span></div>
         <div class="sub" id="stateSub">刚醒 · 记忆 0 条</div>
@@ -87,6 +95,7 @@
       </button>
     </div>
     <input type="file" id="filePic" accept="image/*" hidden>
+    <input type="file" id="fileAvatar" accept="image/*" hidden>
   </footer>
   <div class="foot-note">
     记忆与情绪在本地（<code>data/xiaoxing.db</code>）·

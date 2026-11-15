@@ -11,12 +11,14 @@ HTTP 编排在 server.py（薄层）；LLM 请求在 llm_client.py。
     Emerald 2024 "golden zone" 情绪表达过度反而失真 -> 表达克制：状态条+微色变
     Pezenka 2024 / USF 2022  情绪表达提升拟人化与温暖 -> 回复节奏是文字聊天的韵律通道
 """
+import base64
 import json
 import os
 import re
 import sys
 import threading
 import time
+import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -102,6 +104,7 @@ class ChatServer:
         if store_path is None:
             store_path = os.path.join(ROOT, "data", "xiaoxing.db")
         os.makedirs(os.path.dirname(os.path.abspath(store_path)) or ".", exist_ok=True)
+        self.store_path = store_path     # 用户上传的头像也落在库旁边（同目录 data/）
         store = MemoryStore(store_path)
         self.dh = DigitalHuman(store=store, seed=seed)
         # 向量索引对齐：库里的 vec 表是真值，data/chroma 是派生物。
@@ -131,6 +134,10 @@ class ChatServer:
         self._tts_error = None
         self._tts_lock = threading.Lock()
         self._speak_lock = threading.Lock()   # 合成同一时刻只跑一条（模型非线程安全）
+        # 摄像头（take_a_look）：请求/帧的交接槽——模型在工具循环里挂请求等帧，
+        # 页面前端长轮询取请求、getUserMedia 抓一帧回传。帧只过内存不落盘。
+        self._camera_req = None               # dict(id, question, frame, err, evt) | None
+        self._camera_lock = threading.Lock()
         self._stop = threading.Event()
         if self.idle_seconds and self.idle_seconds > 0:
             self._th = threading.Thread(target=self._wander_loop, daemon=True)
@@ -311,6 +318,48 @@ class ChatServer:
             self.dh.store.commit()
             return self._ui_resolved(cfg)
 
+    # ------------------------------------------------ 用户上传头像
+    # 前端把图片画进 canvas（居中裁方 + 512×512）统一重编码成 JPEG dataURL
+    # 再上传——服务端因此只收一种格式：EXIF（含 GPS）在 canvas 重编码时剥掉，
+    # 体积有界，圆框裁出来刚好是脸。上传成功 = 库旁 avatar.jpg 替换 +
+    # avatar_img 开关置 1（走 set_ui 通道，桌面/网页下一拍全端生效）。
+    AVATAR_MAX_BYTES = 2 * 1024 * 1024   # 解码后 JPEG 上限（512²@0.88 远用不到，防御裸客户端）
+    AVATAR_DATAURL_RE = re.compile(r"data:image/jpeg;base64,([A-Za-z0-9+/=]+)\Z", re.S)
+
+    def avatar_path(self):
+        """用户上传的头像位置：记忆库旁边（data/avatar.jpg）——
+        用户本地文件不进 git；没有就用 web/static/avatar.jpg 出厂默认。"""
+        return os.path.join(os.path.dirname(os.path.abspath(self.store_path)),
+                            "avatar.jpg")
+
+    def set_avatar(self, data_url):
+        """用户点「换头像」上传一张图（JPEG dataURL）。失败时现有文件一字节不动。"""
+        m = self.AVATAR_DATAURL_RE.fullmatch(data_url or "")
+        if not m:
+            return {"ok": False, "error": "bad-format"}
+        try:
+            raw = base64.b64decode(m.group(1))
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "bad-format"}
+        if not raw.startswith(b"\xff\xd8\xff"):        # 真 JPEG 才收（魔数，不信 header）
+            return {"ok": False, "error": "bad-format"}
+        if len(raw) > self.AVATAR_MAX_BYTES:
+            return {"ok": False, "error": "too-large"}
+        path = self.avatar_path()
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, path)          # 原子替换：写一半断电也不会留半张脸
+        except OSError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return {"ok": False, "error": "io-error:%s" % exc}
+        self.set_ui({"avatar_img": 1})     # 开关持久化（自带锁与 commit）
+        return {"ok": True}
+
     # ------------------------------------------------ 对话主流程
     # ------------------------------------------------ 微信式语音条
     # 语音是模型手里的「工具」：在 langgraph 工具循环里由模型自己决定
@@ -394,6 +443,24 @@ class ChatServer:
     }, {
         "type": "function",
         "function": {
+            "name": "take_a_look",
+            "description": "睁开眼睛看一眼用户此刻的样子和周围环境（摄像头拍一帧，"
+                           "你看图说话）。用户让你看他/桌面/周围的东西、想确认用户"
+                           "在不在或状态如何、或你自己想看看此刻的画面时调用。"
+                           "调用后要等两三秒才能看到，别着急；页面没开或用户没给"
+                           "摄像头授权时你会得到诚实的「看不到」。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string",
+                                 "description": "你想从这一帧里知道什么（如：桌面上有什么/用户今天什么状态）。"
+                                                "不填就客观描述画面"},
+                },
+            },
+        },
+    }, {
+        "type": "function",
+        "function": {
             "name": "set_presence",
             "description": "调整你自己在界面上的存在感：情绪辉光强度、识海星星密度。"
                            "想让界面更暗淡/更亮、星空更密/更疏时调用。",
@@ -418,7 +485,11 @@ class ChatServer:
         "改完记得自然提一句，别默默改。\n"
         "【联想工具】recall_related 顺着当前话题把相关记忆捞上来（带来源）："
         "聊到记忆里的人/事、想接一句「说起来…」的时候用，返回的内容自己"
-        "编织进回答，措辞按来源分级。不必每句都调——自然涌上来才自然。")
+        "编织进回答，措辞按来源分级。不必每句都调——自然涌上来才自然。\n"
+        "【眼睛】take_a_look 让你真的看一眼用户和他周围（摄像头拍一帧）："
+        "用户让你看、或你想主动确认此刻的画面时调用，看完基于画面说话。"
+        "帧不落盘，你看过的内容会作为亲眼经历记进记忆——所以看完别描述你"
+        "没看到的东西。")
 
     def _agent_app(self):
         """langgraph 工具循环 agent（惰性编译一次；失败即永久降级为纯文本）。"""
@@ -494,6 +565,11 @@ class ChatServer:
                         except Exception as exc:       # noqa: BLE001
                             outs.append({"role": "tool", "tool_call_id": tc.id,
                                          "content": "没改成：%s" % str(exc)[:80]})
+                    elif tc.function.name == "take_a_look":
+                        # 眼睛：模型发起的「看一眼」——内联等前端抓帧（秒级），
+                        # 与 recall_related 同一阻塞口径；失败/拒绝诚实回话
+                        outs.append({"role": "tool", "tool_call_id": tc.id,
+                                     "content": self._look_camera(args.get("question"))})
                     else:
                         outs.append({"role": "tool", "tool_call_id": tc.id,
                                      "content": "未知工具"})
@@ -1094,6 +1170,98 @@ class ChatServer:
                                   source="用户", rel=0, seg_bnd=0.0,
                                   entity=ents)
         return name, desc, err
+
+    # ------------------------------------------------ 摄像头（take_a_look）
+    # 「看」是模型手里的工具：工具循环里挂出请求 -> 页面前端长轮询取走 ->
+    # getUserMedia 抓一帧回传 -> 视觉模型描述 -> 描述作为工具结果回到模型。
+    # 帧只在内存里过一道、不落盘——摄像头不同于聊天发图，用户没有主动
+    # 选择让这张图留在磁盘上；经历层只存描述（perceive/rel=0，亲眼）。
+    CAM_LOOK_TIMEOUT_S = 8.0     # 前端没开/没授权：模型得到诚实的「看不到」
+    CAM_POLL_WAIT_S = 10.0       # 前端长轮询挂起时长（取请求用）
+    CAM_FRAME_MAX_BYTES = 4 * 1024 * 1024
+
+    def _look_camera(self, question, timeout=None):
+        """看一眼：挂请求 -> 等前端抓帧 -> 视觉模型描述 -> 亲眼经历入库。
+
+        任何一环失败都返回诚实的「看不到」文案（绝不编造），不抛异常——
+        工具循环里抛错会打断整轮对话。"""
+        evt = threading.Event()
+        req = {"id": uuid.uuid4().hex[:12],
+               "question": (question or "").strip()[:200],
+               "frame": None, "err": None, "evt": evt}
+        with self._camera_lock:
+            self._camera_req = req
+        got = evt.wait(self.CAM_LOOK_TIMEOUT_S if timeout is None else timeout)
+        with self._camera_lock:
+            if self._camera_req is req:
+                self._camera_req = None      # 过期请求下架，长轮询不再拿到
+        if not got or not req["frame"]:
+            return req["err"] or "（这会儿看不到——页面没开着，或没给摄像头授权）"
+        try:
+            from vision.look import DEFAULT_QUESTION, describe_image
+            q = "这是你的摄像头此刻拍到的画面。" + (req["question"] or DEFAULT_QUESTION)
+            lum = req.get("lum")
+            if isinstance(lum, (int, float)) and lum < 16:
+                # 前端亮度检测：全黑多半是授权没给成功/镜头被挡——给模型准确线索，
+                # 别让它对着黑帧猜「摄像头没开」
+                q += ("（前端测得画面平均亮度只有 %.0f/255，近乎全黑——如果不是真的"
+                      "关着灯，最可能是摄像头授权没成功或镜头被挡住）" % lum)
+            desc = describe_image(req["frame"], question=q, timeout=60)
+        except Exception as exc:               # noqa: BLE001
+            return "（画面拿到了，但看不了：%s）" % str(exc)[:100]
+        with self.dh.store.lock:
+            ents = ",".join(dict.fromkeys(
+                e[2] for e in self.dh.ex.find_entities(desc))) or None
+            self.dh.store.add_obs(time.time(), "perceive", "image",
+                                  "[摄像头] %s" % desc, source="自己",
+                                  rel=0, seg_bnd=0.0, entity=ents)
+        return desc
+
+    def camera_poll(self, wait_s=None):
+        """前端长轮询：挂起到有「看」请求或超时。一次只挂一个 poller（页面一个）。"""
+        wait = self.CAM_POLL_WAIT_S if wait_s is None else max(0.0, min(10.0, float(wait_s)))
+        deadline = time.time() + wait
+        while True:
+            with self._camera_lock:
+                req = self._camera_req
+                if req is not None:
+                    return {"pending": True, "id": req["id"],
+                            "question": req["question"]}
+            if time.time() >= deadline or self._stop.is_set():
+                return {"pending": False}
+            time.sleep(0.05)
+
+    def camera_frame(self, req_id, data_uri=None, err=None, lum=None):
+        """前端回传一帧（或一个失败原因）。id 对不上 = 过期请求，拒收。"""
+        with self._camera_lock:
+            req = self._camera_req
+            if req is None or req.get("id") != str(req_id or ""):
+                return {"ok": False, "error": "no-pending-request"}
+            if err:
+                req["err"] = "（看不到：%s）" % str(err)[:80]
+            else:
+                m = re.fullmatch(r"data:image/jpeg;base64,([A-Za-z0-9+/=]+)",
+                                 data_uri or "")
+                raw = None
+                if not m:
+                    req["err"] = "（前端回传的帧不是认识的 JPEG）"
+                else:
+                    try:
+                        raw = base64.b64decode(m.group(1))
+                    except (ValueError, TypeError):
+                        req["err"] = "（前端回传的帧解不开）"
+                if raw is not None and not raw.startswith(b"\xff\xd8\xff"):
+                    req["err"] = "（帧不是真 JPEG）"
+                elif raw is not None and len(raw) > self.CAM_FRAME_MAX_BYTES:
+                    req["err"] = "（帧太大）"
+                elif raw is not None:
+                    req["frame"] = data_uri
+                    try:
+                        req["lum"] = max(0.0, min(255.0, float(lum)))
+                    except (TypeError, ValueError):
+                        req["lum"] = None
+            req["evt"].set()
+        return {"ok": True}
 
     def _ensure_heard(self, hear_out, text, speaker, t, valence=None):
         """含问词（呢/？/吗…）的句子 tick 会跳过 writer（「问句不断言」——

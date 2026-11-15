@@ -96,6 +96,18 @@
 按钮，用户正常说话即可，模型判断此刻发语音更应景时才调用 send_voice。
 前端只负责播放语音条（点开听，刷新后退化成无音频的摘要条）。
 
+👁 看一眼（take_a_look，同样是模型的决定）：
+  慢路径 langgraph 工具循环 → 模型调 take_a_look{question}
+       └→ 挂出看请求（内存槽 + Event）→ 页面常驻的 /api/camera/poll
+            长轮询立刻取走 → getUserMedia 抓一帧（抓完立即停轨道，摄像头灯灭）
+            → POST /api/camera/frame → vision/look.py describe_image
+            → 描述作为工具结果回到模型，同时写 obs(perceive/rel=0) 亲眼经历
+  帧只在内存过一道、不落盘（摄像头≠聊天发图，用户没选择让这张图留盘）；
+  页面没开 / 没授权 / 坏帧 → 模型得到诚实的「看不到」，绝不编造。
+  历史注：CLI 时代（main.py）摄像头由关键词表触发（VISION_WORDS if-else），
+  web 版已工具化交给模型决策；vision/camera.py 是 Windows 时期的服务端
+  cv2 抓帧旧实现，macOS 上没有 TCC 授权不可用，保留仅作参考。
+
 ## 前端两条硬约定（踩过坑，别回退）
 
 1. **作者写 `display` 的元素，必须自带 `[hidden]` 规则**。UA 的

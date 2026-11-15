@@ -16,6 +16,10 @@
     POST /api/forget     撤回一条记忆（不删经历，历史回放仍可还原）
     GET/POST /api/settings          API Key 配置（只落本机，不进 git）
     POST /api/settings/test         用一条 1-token 请求验证连通
+    POST /api/avatar                用户换头像（canvas 重编码的 JPEG dataURL；
+                                    落 data/avatar.jpg，不进 git）
+    GET  /api/camera/poll           前端长轮询：小星想看一眼时立即返回请求
+    POST /api/camera/frame          前端回传抓到的摄像头帧（内存直达，不落盘）
     POST /api/shutdown              优雅关闭（WAL 合并 + 线程退出）
 
 编排逻辑在 chat_service.py（ChatServer），LLM 请求在 llm_client.py，
@@ -29,6 +33,7 @@ import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,7 +51,8 @@ STATIC = os.path.join(HERE, "static")
 # GET 打上来给 405 而不是 404——curl 不带 -d 默认发 GET，容易踩。
 POST_ONLY = frozenset(("/api/chat", "/api/settings/test", "/api/correct",
                        "/api/forget", "/api/shutdown",
-                       "/api/speak", "/api/clear_chat", "/api/ui"))
+                       "/api/speak", "/api/clear_chat", "/api/ui",
+                       "/api/avatar"))
 
 
 def make_handler(app, httpd=None):
@@ -63,8 +69,8 @@ def make_handler(app, httpd=None):
             self.end_headers()
             self.wfile.write(body)
 
-        def _static(self, name):
-            path = os.path.join(STATIC, name)
+        def _static(self, name, root=None):
+            path = os.path.join(root or STATIC, name)
             if not os.path.isfile(path):
                 self._json(dict(error="not found"), 404)
                 return
@@ -98,8 +104,13 @@ def make_handler(app, httpd=None):
             elif route == "/app.js":
                 self._static("app.js")
             elif route == "/avatar.jpg":
-                # 小星的头像图（ui_config.avatar_img 开关控制前端是否用）
-                self._static("avatar.jpg")
+                # 小星的头像图（ui_config.avatar_img 开关控制前端是否用）：
+                # 用户上传的优先（库旁 avatar.jpg，本地文件不进 git），
+                # 没有则用项目自带默认（web/static/avatar.jpg）
+                user_av = app.avatar_path()
+                self._static("avatar.jpg",
+                             root=(os.path.dirname(user_av)
+                                   if os.path.isfile(user_av) else None))
             elif route == "/api/state":
                 self._json(app.state())
             elif route == "/api/graph":
@@ -135,6 +146,12 @@ def make_handler(app, httpd=None):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif route == "/api/camera/poll":
+                # 「看」的长轮询：页面常驻一个 poller，小星调 take_a_look 时
+                # 这一挂起的 GET 立刻醒来去抓帧（wait 上限 10s，0 = 立返）
+                q = parse_qs(urlsplit(self.path).query)
+                wait = (q.get("wait") or ["10"])[0]
+                self._json(app.camera_poll(wait))
             elif route == "/api/persona":
                 from dh.limbic.persona import Persona
                 # snapshot 会经 stage_info() 写 calib（阶段首现/晋升）——
@@ -214,6 +231,18 @@ def make_handler(app, httpd=None):
             elif route == "/api/ui":
                 # 小星（或用户）改前端外观：白名单校验+钳制在 set_ui 里
                 self._json(app.set_ui(payload))
+            elif route == "/api/avatar":
+                # 用户换头像：body 是 JSON {"data": "data:image/jpeg;base64,…"}
+                # （前端 canvas 统一重编码成 JPEG——校验与落盘在 set_avatar 里）
+                self._json(app.set_avatar(payload.get("data") or ""))
+            elif route == "/api/camera/frame":
+                # 「看」的帧回传：{"id": …, "data": dataURI, "lum": 亮度} 或
+                # {"id": …, "err": …}，校验/交接在 camera_frame 里（帧只过内存，
+                # 不落盘）
+                self._json(app.camera_frame(payload.get("id"),
+                                            payload.get("data"),
+                                            err=payload.get("err"),
+                                            lum=payload.get("lum")))
             else:
                 self._json(dict(error="not found"), 404)
 

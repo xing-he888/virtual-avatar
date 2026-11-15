@@ -91,5 +91,98 @@ ok("recall_related" in names, "工具已注册（LLM 自主决定何时联想）
 ok(app.related_for("完全无关的话题量子涨落") == "",
    "无关联话题诚实返回空（不硬凑）")
 
+# ---------------------------------------------------------------- 6 换头像
+# 用户点相机徽标上传（前端 canvas 统一重编码成 JPEG dataURL）→ set_avatar 校验
+# → 原子落库旁 avatar.jpg（不进 git）→ avatar_img 开关置 1（走 set_ui 通道）
+print("\n[6] 用户换头像：格式校验 / 原子落盘 / 开关联动")
+import base64 as _b64  # noqa: E402
+
+ok(app.avatar_path() == os.path.join(tmp, "avatar.jpg"),
+   "头像落在记忆库旁边（data/ 本地文件，不进 git）", app.avatar_path())
+
+ok(app.set_avatar("data:image/png;base64,AAAA")["ok"] is False,
+   "只收 JPEG dataURL（PNG/裸串拒绝）")
+ok(app.ui_config()["avatar_img"] == 0, "失败上传不动现有开关")
+
+TINY_JPEG = "data:image/jpeg;base64," + _b64.b64encode(
+    b"\xff\xd8\xff\xe0" + b"\x00" * 16).decode()   # 魔数开头的最小 JPEG（服务端只做魔数验证）
+ok(app.set_avatar(TINY_JPEG)["ok"] is True, "合法 JPEG dataURL 收下")
+ok(app.ui_config()["avatar_img"] == 1, "上传成功 = 图片头像模式自动打开")
+with open(app.avatar_path(), "rb") as f:
+    head = f.read(3)
+ok(head == b"\xff\xd8\xff", "落盘的是真 JPEG（魔数验证，不信 header）", str(head))
+
+before = open(app.avatar_path(), "rb").read()
+FAKE_JPEG = "data:image/jpeg;base64," + _b64.b64encode(b"definitely not a jpeg").decode()
+ok(app.set_avatar(FAKE_JPEG)["ok"] is False, "魔数不对的假 JPEG 拒绝")
+ok(open(app.avatar_path(), "rb").read() == before, "拒绝时不覆盖现有头像文件")
+OVERSIZE = "data:image/jpeg;base64," + _b64.b64encode(
+    b"\xff\xd8\xff" + b"\x00" * app.AVATAR_MAX_BYTES).decode()
+ok(app.set_avatar(OVERSIZE)["error"] == "too-large", "超限（2MB 解码后）拒绝")
+ok(open(app.avatar_path(), "rb").read() == before, "超限拒绝同样不动现有文件")
+
+# ---------------------------------------------------------------- 7 摄像头
+# 「看」是模型手里的工具（take_a_look）：工具循环挂请求 -> 页面长轮询取走
+# -> getUserMedia 抓帧回传 -> 视觉模型描述 -> 亲眼经历入库。这里验后端交接
+# 协议（describe_image 打桩——测试不真调视觉 API、不依赖 Key）。
+print("\n[7] 摄像头 take_a_look：注册 / 诚实超时 / 交接握手 / 坏帧拒收")
+import threading as _th  # noqa: E402
+
+import vision.look as _vlook  # noqa: E402
+
+names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS]
+ok("take_a_look" in names, "眼睛工具已注册（模型自己决定何时看）")
+
+app.CAM_LOOK_TIMEOUT_S = 0.2                      # 测试里超时收短
+r = app._look_camera("测试")
+ok("看不到" in r, "页面没开时诚实返回看不到（不编造）", r[:40])
+ok(app.camera_poll(0)["pending"] is False, "超时后请求已下架（长轮询拿不到）")
+
+app.CAM_LOOK_TIMEOUT_S = 5.0
+_fake = {"desc": "测试看到的画面内容"}
+_orig = _vlook.describe_image
+_vlook.describe_image = (
+    lambda uri, question="", timeout=90: _fake["desc"] + "（问:%s）" % question[:12])
+try:
+    box = {}
+    th = _th.Thread(target=lambda: box.update(
+        r=app._look_camera("桌面上有什么")), daemon=True)
+    th.start()
+    poll = app.camera_poll(2.0)
+    ok(poll["pending"] is True and poll["question"] == "桌面上有什么",
+       "长轮询立刻取到看请求（含问题）", str(poll))
+    ok(app.camera_frame(poll["id"], "data:image/jpeg;base64,!") ["ok"] is True,
+       "坏帧回传也收（交接不卡死）")
+    th.join(timeout=3.0)
+    ok("JPEG" in box.get("r", ""), "坏帧 -> 诚实文案而非异常", box.get("r", "")[:40])
+    ok(app.camera_poll(0)["pending"] is False, "看完请求下架")
+
+    th = _th.Thread(target=lambda: box.update(r2=app._look_camera("")), daemon=True)
+    th.start()
+    poll = app.camera_poll(2.0)
+    ok(app.camera_frame(poll["id"], "data:image/jpeg;base64,"
+                        + _b64.b64encode(b"hello").decode())["ok"] is True, "假 JPEG 回传")
+    th.join(timeout=3.0)
+    ok("不是真 JPEG" in box.get("r2", ""), "魔数不对的帧拒收", box.get("r2", "")[:40])
+
+    th = _th.Thread(target=lambda: box.update(r3=app._look_camera("")), daemon=True)
+    th.start()
+    poll = app.camera_poll(2.0)
+    ok(app.camera_frame("wrong-id", "data:image/jpeg;base64,AAAA")["error"]
+       == "no-pending-request", "过期/错 id 拒收")
+    ok(app.camera_frame(poll["id"], "data:image/jpeg;base64," + _b64.b64encode(
+        b"\xff\xd8\xff" + b"\x01" * 64).decode())["ok"] is True, "真帧回传")
+    th.join(timeout=3.0)
+    ok(box.get("r3", "").startswith("测试看到的画面内容"),
+       "帧 -> 视觉模型描述 -> 工具结果", box.get("r3", "")[:40])
+    row = app.dh.store.con.execute(
+        "SELECT payload FROM obs WHERE payload LIKE '[摄像头]%' "
+        "ORDER BY obs_id DESC LIMIT 1").fetchone()
+    ok(row is not None and "测试看到的画面内容" in row[0],
+       "看到的内容作为亲眼经历入库（帧本身不落盘）", (row or [""])[0][:40])
+finally:
+    _vlook.describe_image = _orig
+app.CAM_LOOK_TIMEOUT_S = 8.0
+
 app.shutdown()
 print("\n全部通过：%d 项断言" % PASS)

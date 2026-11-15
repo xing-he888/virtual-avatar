@@ -69,36 +69,34 @@ function chip(cls, text) {
 // ui_config.avatar_img 开（用户装了图片头像）时，小星的聊天气泡也用照片；
 // 用户自己的 🧑 和游移的 💭 是标记不是身份，保持 emoji。
 let avatarImgOn = false;
+let avatarV = 0;            // 头像图版本：每次换图 +1 拍（?v=），img 才会重新拉
+const avatarURL = () => (avatarV ? "/avatar.jpg?v=" + avatarV : "/avatar.jpg");
+
+// 图片头像的统一画法：没有 img 就造，有就只在版本变了时换 src——
+// src 没变浏览器不重新请求，「换头像」必须靠 ?v= 抬版本才刷得动
+function setAvatarImg(av) {
+  let img = av.querySelector("img");
+  if (!img) {
+    img = document.createElement("img");
+    img.alt = "小星";
+    av.textContent = "";
+    av.appendChild(img);
+  }
+  const url = avatarURL();
+  if (img.getAttribute("src") !== url) img.src = url;
+}
 
 function paintAvatarEl(av, emoji) {
   av.dataset.emoji = emoji || "🙂";
-  if (avatarImgOn) {
-    if (!av.querySelector("img")) {
-      av.textContent = "";
-      const img = document.createElement("img");
-      img.src = "/avatar.jpg";
-      img.alt = "小星";
-      av.appendChild(img);
-    }
-  } else {
-    av.textContent = av.dataset.emoji;
-  }
+  if (avatarImgOn) setAvatarImg(av);
+  else av.textContent = av.dataset.emoji;
 }
 
 function repaintAvatars() {
   document.querySelectorAll(".msg .avatar").forEach((av) => {
     if (av.dataset.user) return;                       // 用户的头像不动
-    if (avatarImgOn) {
-      if (!av.querySelector("img")) {
-        av.textContent = "";
-        const img = document.createElement("img");
-        img.src = "/avatar.jpg";
-        img.alt = "小星";
-        av.appendChild(img);
-      }
-    } else {
-      av.textContent = av.dataset.emoji || "🙂";
-    }
+    if (avatarImgOn) setAvatarImg(av);
+    else av.textContent = av.dataset.emoji || "🙂";
   });
 }
 
@@ -388,14 +386,9 @@ function applyUI(ui) {
   avatarImgOn = imgOn;
   if (imgOn) {
     // 图片头像：圆框里塞 <img>（情绪辉光/色相环继续作用在框上）。
-    // 一次渲染成 img 后，applyMood 的 emoji 轮询就不该再覆盖它
-    if (!av.querySelector("img")) {
-      const img = document.createElement("img");
-      img.src = "/avatar.jpg";
-      img.alt = "小星";
-      av.textContent = "";
-      av.appendChild(img);
-    }
+    // 一次渲染成 img 后，applyMood 的 emoji 轮询就不该再覆盖它；
+    // 换了新图时靠 avatarURL() 的 ?v= 版本号让 img 重新拉
+    setAvatarImg(av);
   } else if (ui.avatar_emoji) {
     av.textContent = ui.avatar_emoji;
   }
@@ -820,3 +813,198 @@ $("filePic").addEventListener("change", (e) => {
   e.target.value = "";
 });
 $("picPreview").querySelector(".pic-x").addEventListener("click", clearPreview);
+
+// ---------- 换头像（用户动作：本地选图 → canvas 居中裁方重编码 → 上传）----------
+// 与聊天发图（compressImage）同一族：服务端只收 canvas 重编码的 JPEG——
+// EXIF（含 GPS）在浏览器里就剥掉了，尺寸/体积有界，圆形框裁出来刚好是脸。
+// 小星能开关图片模式（set_own_avatar 的 avatar_img），但换图只能是用户——
+// 「给 LLM 的参数只收枚举和数值」的红线不破。
+function avatarFileToJpeg(file, done) {
+  const rd = new FileReader();
+  rd.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const side = Math.min(img.width, img.height);
+      const cv = document.createElement("canvas");
+      cv.width = cv.height = 512;
+      cv.getContext("2d").drawImage(img,
+        (img.width - side) / 2, (img.height - side) / 2, side, side,
+        0, 0, 512, 512);
+      done(cv.toDataURL("image/jpeg", 0.88));
+    };
+    img.onerror = () => done(null);        // 浏览器都打不开的图（如 .heic）
+    img.src = rd.result;
+  };
+  rd.readAsDataURL(file);
+}
+
+$("btnAvatar").addEventListener("click", () => $("fileAvatar").click());
+$("fileAvatar").addEventListener("change", (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  if (f.size > 25 * 1024 * 1024) { alert("图片太大——选一张 25MB 以内的"); return; }
+  avatarFileToJpeg(f, async (uri) => {
+    if (!uri) { alert("这张图浏览器打不开，换一张 JPG / PNG 试试"); return; }
+    try {
+      const r = await fetch("/api/avatar", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: uri }),
+      });
+      const s = await r.json();
+      if (!s.ok) { alert("换头像失败：" + (s.error || "未知原因")); return; }
+      avatarV = Date.now();                // 抬版本：所有气泡的 img 重拉
+      repaintAvatars();
+      refreshState();                      // 拉到 avatar_img=1，顶栏跟着换
+    } catch (err) {
+      alert("网络异常：" + err.message);
+    }
+  });
+});
+
+// ---------- 摄像头：小星想看时，由页面抓一帧回传 ----------
+// 「看」是模型手里的工具（take_a_look）：他决定什么时候看；页面的职责只有
+// 抓帧配合。同意关口交给系统/浏览器自己的授权弹窗（首次 getUserMedia 时
+// 出现，一次授权长期有效）——页面不再叠加确认（同步 confirm 会阻塞抓帧、
+// 吃掉后端的等待窗口）。帧只走内存：抓完立即停轨道（摄像头灯灭），后端
+// 不落盘，经历层只存描述。
+function camToast(show) {
+  let t = document.getElementById("camToast");
+  if (!t) {
+    t = document.createElement("div");
+    t.id = "camToast";
+    t.className = "cam-toast";
+    t.textContent = "📷 小星正在看一眼…";
+    document.body.appendChild(t);
+  }
+  t.hidden = !show;
+}
+
+// Worker 定时器：后台/最小化窗口里 setTimeout 会被浏览器节流成分钟级，
+// Worker 的计时器不受影响——「看一眼」的超时竞赛必须用它才可靠
+function workerSleep(ms) {
+  return new Promise((res) => {
+    const w = new Worker(URL.createObjectURL(
+      new Blob(["setTimeout(()=>postMessage(0)," + ms + ")"])));
+    w.onmessage = () => { w.terminate(); res(); };
+  });
+}
+
+async function grabFrame() {
+  // 整个抓帧包一层 7s 死线（Worker 计时不受后台节流）：任何一环悬挂——
+  // 授权弹窗没人答、video.play() 在某些内核不起播——都被打断。要么出帧，
+  // 要么如实报错，绝不吃掉后端 8s 的等待窗口。
+  return Promise.race([
+    _grabFrame(),
+    workerSleep(7000).then(() => ({ err: "抓帧超时" })),
+  ]);
+}
+
+// 32×16 降采样亮度（0-255）：全黑检测——授权没给/镜头被挡时，模型能拿到
+// 准确线索而不是对着黑帧瞎猜「摄像头没开」
+function frameLum(cv) {
+  const small = document.createElement("canvas");
+  small.width = 16; small.height = 16;
+  const g = small.getContext("2d", { willReadFrequently: true });
+  g.drawImage(cv, 0, 0, 16, 16);
+  const d = g.getImageData(0, 0, 16, 16).data;
+  let s = 0;
+  for (let i = 0; i < d.length; i += 4) s += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+  return Math.round(s / (d.length / 4));
+}
+
+async function _grabFrame() {
+  let stream;
+  try {
+    // 授权弹窗被忽略/设备卡死时 getUserMedia 会永远悬挂——6s 竞赛超时
+    stream = await Promise.race([
+      navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 } } }),
+      workerSleep(6000).then(() => { throw new Error("授权/打开超时"); }),
+    ]);
+  } catch (e) {
+    return { err: "摄像头打不开（" + (e.name || e.message || "未授权") + "）" };
+  }
+  let cv;
+  try {
+    const track = stream.getVideoTracks()[0];
+    if (window.MediaStreamTrackProcessor) {
+      // Chromium/Electron 正道：直接从轨道读原始帧（WebCodecs）。不依赖
+      // video 元素渲染——离屏元素不参与合成、play() 在个别内核不起播，
+      // 走渲染路径都会画出一帧黑（实测踩过）
+      const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+      await workerSleep(500);                 // 刚开镜头前几帧欠曝，先热一下
+      let frame = null;
+      for (let i = 0; i < 5; i++) {           // 连读几帧，留最新的一帧
+        const r = await Promise.race([reader.read(), workerSleep(2500).then(() => null)]);
+        if (!r || r.done || !r.value) break;
+        if (frame) frame.close();
+        frame = r.value;
+      }
+      if (!frame) return { err: "摄像头打开了但一帧都没来——最可能是 macOS 没给摄像头"
+          + "权限（系统设置→隐私与安全性→摄像头，允许小星），或镜头被挡" };
+      cv = document.createElement("canvas");
+      cv.width = Math.min(768, frame.displayWidth);
+      cv.height = Math.round(cv.width * frame.displayHeight / frame.displayWidth);
+      cv.getContext("2d").drawImage(frame, 0, 0, cv.width, cv.height);
+      frame.close();
+      try { reader.cancel(); } catch (e) { /* 流随手关 */ }
+    } else {
+      // 兜底（无 WebCodecs 的内核）：video 元素渲染路径
+      const video = document.createElement("video");
+      video.srcObject = stream;
+      video.muted = true;
+      video.setAttribute("playsinline", "");
+      video.style.cssText = "position:fixed;left:0;bottom:0;width:32px;height:24px;opacity:.01";
+      document.body.appendChild(video);
+      try {
+        await Promise.race([video.play(), workerSleep(2000)]);
+        if (video.requestVideoFrameCallback) {
+          await Promise.race([
+            new Promise((res) => video.requestVideoFrameCallback(() => res())),
+            workerSleep(2000),
+          ]);
+        }
+        await workerSleep(500);
+        const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+        cv = document.createElement("canvas");
+        cv.width = Math.min(768, vw);
+        cv.height = Math.round(cv.width * vh / vw);
+        cv.getContext("2d").drawImage(video, 0, 0, cv.width, cv.height);
+      } finally {
+        video.remove();
+      }
+    }
+    return { data: cv.toDataURL("image/jpeg", 0.8), lum: frameLum(cv) };
+  } finally {
+    stream.getTracks().forEach((t) => t.stop());    // 用完即关：摄像头灯灭
+  }
+}
+
+async function postFrame(id, body) {
+  await fetch("/api/camera/frame", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(Object.assign({ id }, body)),
+  });
+}
+
+async function cameraLoop() {
+  try {
+    const r = await fetch("/api/camera/poll?wait=10");
+    const s = await r.json();
+      if (s.pending) {
+        let body;
+        try {
+          camToast(true);                             // 非阻塞提示：灯+角标都让用户知情
+          const fr = await grabFrame();               // 授权拒绝/没摄像头也如实上报
+          body = fr.err ? { err: fr.err } : { data: fr.data, lum: fr.lum };
+        } catch (capErr) {
+          body = { err: "抓帧失败（" + (capErr.message || capErr) + "）" };
+        } finally {
+          camToast(false);
+        }
+        await postFrame(s.id, body);
+      }
+  } catch (e) { /* 服务没起；歇一下重新挂上 */ }
+  workerSleep(300).then(cameraLoop);      // Worker 计时：后台窗口也不节流
+}
+cameraLoop();

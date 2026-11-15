@@ -154,6 +154,9 @@ def make_handler(app, httpd=None):
                 q = parse_qs(urlsplit(self.path).query)
                 wait = (q.get("wait") or ["10"])[0]
                 self._json(app.camera_poll(wait))
+            elif route.startswith("/api/voice/cache/"):
+                # 死气泡回听：从内存缓存取最近的聊天语音（不落盘，重启即清）
+                self._json(app.get_voice_cache(route.rsplit("/", 1)[-1]))
             elif route == "/api/persona":
                 from dh.limbic.persona import Persona
                 # snapshot 会经 stage_info() 写 calib（阶段首现/晋升）——

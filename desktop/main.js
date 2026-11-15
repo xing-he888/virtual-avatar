@@ -51,6 +51,11 @@ function waitForServer(tries = 60) {
 
 async function create() {
   nativeTheme.themeSource = "dark";
+  // 切到别的应用时不能让小星「睡着」：Chromium 默认对被遮挡的页面做
+  // 节流/挂起——计时器钳到秒级、JS 冻结，模型回复到了前端没人接，
+  // 用户只能重发（实测踩过）。两层开关全关掉节流：
+  app.commandLine.appendSwitch("disable-background-timer-throttling");
+  app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
   startBackend();
   await waitForServer();
   win = new BrowserWindow({
@@ -63,10 +68,32 @@ async function create() {
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,          // 渲染层拿不到 Node 能力——安全默认
+      backgroundThrottling: false,     // 渲染层全速运行：后台也要接住模型输出
     },
   });
   win.loadURL(`http://127.0.0.1:${PORT}/`);
   win.on("closed", () => { win = null; });
+  // 识海星图开独立小窗（单例）：聊天页原地不动，思考中的回复不丢。
+  // 子窗口被节流无所谓——星图在后台暗着就行，聊天主窗才需要全速。
+  let seaWin = null;
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (!url.endsWith("/sea")) {
+      return { action: "allow" };
+    }
+    if (seaWin && !seaWin.isDestroyed()) {
+      seaWin.focus();
+      return { action: "deny" };
+    }
+    seaWin = new BrowserWindow({
+      width: 1000, height: 740,
+      title: "识海 · 记忆星图",
+      backgroundColor: "#010104",
+      autoHideMenuBar: true,
+    });
+    seaWin.loadURL(`http://127.0.0.1:${PORT}/sea`);
+    seaWin.on("closed", () => { seaWin = null; });
+    return { action: "deny" };   // 已自己开窗，别让默认流程再开一个
+  });
   if (process.env.XIAOXING_SMOKE) {    // 自动化冒烟：5 秒后自退
     setTimeout(() => app.quit(), 5000);
   }

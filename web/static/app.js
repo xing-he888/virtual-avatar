@@ -315,7 +315,7 @@ function unlockAudio() {
   _audioEl.play().catch(() => {});
 }
 
-function addVoiceBubble(seconds, src, tip) {
+function addVoiceBubble(seconds, src, tip, voiceId) {
   const row = document.createElement("div");
   row.className = "msg xiaoxing";
   const av = document.createElement("div");
@@ -331,16 +331,24 @@ function addVoiceBubble(seconds, src, tip) {
   if (tip) b.title = tip;
   const meta = document.createElement("div");
   meta.className = "meta";
-  meta.appendChild(chip("", "语音条 · 本地不留存"));
+  meta.appendChild(chip("", "语音条 · 不落盘 · 近期可回听"));
   col.appendChild(b);
   col.appendChild(meta);
   row.append(av, col);
   chatEl.appendChild(row);
   chatEl.scrollTop = chatEl.scrollHeight;
   if (!src) {
-    b.title = "语音条不留档——这条只剩记忆里的摘要";
+    // 死气泡：音频随旧页面没了，但服务端内存里暂存着最近 24 条——
+    // 凭经历层的 id 标记找回，找回失败才真的只剩摘要
+    b.title = "语音条不落盘——正在从内存找回…";
+    if (voiceId) reviveVoiceBubble(b, voiceId, tip);
+    else b.title = "语音条不落盘——这条只剩记忆里的摘要";
     return;
   }
+  bindVoicePlay(b, src);
+}
+
+function bindVoicePlay(b, src) {
   b.onclick = () => {
     if (!_audioEl) unlockAudio();
     if (_activeVoiceBar === b) {          // 再点 = 暂停
@@ -356,6 +364,19 @@ function addVoiceBubble(seconds, src, tip) {
       b.querySelector(".vicon").innerHTML = ICON_PAUSE;
     }).catch(() => { b.title = "浏览器拦截了播放——再点一次就出声"; });
   };
+}
+
+function reviveVoiceBubble(b, voiceId, tip) {
+  fetch("/api/voice/cache/" + voiceId).then((r) => r.json()).then((s) => {
+    if (!s.voice) {
+      b.title = "语音缓存已过期（1 小时自动清除），只剩文字摘要";
+      return;
+    }
+    b.classList.remove("dead");
+    b.querySelector(".vicon").innerHTML = ICON_PLAY;
+    b.title = tip || "";
+    bindVoicePlay(b, s.voice.data);
+  }).catch(() => {});
 }
 
 // ---------- 状态轮询 ----------
@@ -758,20 +779,31 @@ $("btnMemClose").addEventListener("click", () => { $("memMask").hidden = true; }
 $("btnGrowth").addEventListener("click", openGrowth);
 $("btnGrowClose").addEventListener("click", () => { $("growMask").hidden = true; });
 // 白底/黑底切换：简白(deepspace) ↔ 墨黑(ink)，走小星自己的 /api/ui 通道，
-// 偏好落 meta 全端同步（桌面版下一拍跟随）
+// 偏好落 meta 全端同步（桌面版下一拍跟随）。
+// 响应里就是解析好的全套主题——立即 applyUI，不等 4 秒一轮的状态轮询
+// （用户实测：等轮询每次点击要白等好几秒）。
 $("btnTheme").addEventListener("click", async () => {
-  await fetch("/api/ui", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ background: currentBg === "ink" ? "deepspace" : "ink" }),
-  });
+  const bg = currentBg === "ink" ? "deepspace" : "ink";
+  try {
+    const cfg = await (await fetch("/api/ui", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ background: bg }),
+    })).json();
+    applyUI(cfg);      // 立即换装；setThemeIcon 同步更新 currentBg
+  } catch (e) { /* 网络异常：下一拍轮询兜底 */ }
 });
-// ---------- 入页还原聊天记录 ----------
-// 记录以 obs 落盘（用户/小星 told+text），服务器重启也不丢；
-// 这里把它读回来补气泡，之后才决定要不要放欢迎语。
-const GREETING = "我醒着呢。跟我说的话我都记着——换号、搬家这种事，过几天再问我也答得上来。右上角⚙里配好 API Key，我就能好好说话。";
+// 识海必须是独立窗口而不是整页跳转：跳走会掐断进行中的聊天请求，
+// 思考中的回复就丢了（实测踩过）。preventDefault + window.open，
+// 浏览器里是新标签页，桌面端由 main.js 开成独立小窗（单例）。
+$("btnSea").addEventListener("click", (e) => {
+  e.preventDefault();
+  window.open("/sea", "xiaoxingSea", "width=1000,height=740");
+});
 
+// ---------- 入页还原聊天记录 ----------
+// 记录以 obs 落盘（用户/小星 told+text），服务器重启也不丢。
+// 用户裁决：空窗口不加开场白——不需要任何提示。
 async function restoreHistory() {
-  let restored = false;
   try {
     const r = await fetch("/api/history");
     const s = await r.json();
@@ -780,14 +812,10 @@ async function restoreHistory() {
         // 用户发过的图：缩略图存档在项目 data/images/
         addBubble("user", rec.text || "（一张图）", { image: "/img/" + rec.image });
       } else if (rec.role === "user") addBubble("user", rec.text);
-      else if (rec.channel === "voice") addVoiceBubble(rec.seconds || 0, null, rec.text);
+      else if (rec.channel === "voice") addVoiceBubble(rec.seconds || 0, null, rec.text, rec.voice_id);
       else addBubble("xiaoxing", rec.text, rec);
-      restored = true;
     }
   } catch (e) { /* 服务没起，忽略 */ }
-  if (!restored) {
-    addBubble("xiaoxing", GREETING, { mood: { emoji: "🙂", p: 0, a: 0 } });
-  }
 }
 
 // ---------- 清空聊天窗口 ----------
@@ -797,9 +825,7 @@ async function clearChat() {
   try {
     await fetch("/api/clear_chat", { method: "POST", body: "{}" });
   } catch (e) { /* 服务没起也照常清视图 */ }
-  chatEl.innerHTML = "";
-  addBubble("xiaoxing", "（窗口已清空。聊过的内容我都记得——直接继续就行。）",
-            { mood: { emoji: "🙂", p: 0, a: 0 } });
+  chatEl.innerHTML = "";     // 静默清空：不加确认气泡（用户裁决：不需要提醒）
   refreshState();
 }
 

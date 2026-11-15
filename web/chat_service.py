@@ -12,6 +12,7 @@ HTTP 编排在 server.py（薄层）；LLM 请求在 llm_client.py。
     Pezenka 2024 / USF 2022  情绪表达提升拟人化与温暖 -> 回复节奏是文字聊天的韵律通道
 """
 import base64
+from collections import OrderedDict
 import json
 import os
 import re
@@ -114,6 +115,11 @@ class ChatServer:
         self.llm = LLMClient(settings_path)
         self.settings_path = settings_path
         self.history = []          # 本页会话的消息（内存里，刷新不丢，重启丢）
+        # 语音回听缓存：聊天语音的音频只过内存不落盘（设计纪律）。优先存
+        # Redis（本机常驻服务，TTL 24 小时，后端重启也不丢）——Redis 不可用
+        # 自动退回进程内存（重启即清）。惰性连接：用的时候才试。
+        self._voice_redis = None
+        self._voice_mem = OrderedDict()
         self.idle_seconds = (config.IDLE_WANDER_S if idle_seconds is None
                              else idle_seconds)
         self.last_activity = time.time()
@@ -746,7 +752,68 @@ class ChatServer:
         out = dict(res["voice"])
         out["tone"] = name
         out["content"] = content
+        self._cache_voice(out, content)    # 进回听缓存（内存）
         return out
+
+    VOICE_CACHE_TTL = 1 * 3600      # 回听缓存 1 小时，Redis 到期自动弹出清掉
+
+    def _voice_redis_connect(self):
+        """惰性连 Redis（用户本机常驻的 127.0.0.1:6379）；连不上就退回内存。"""
+        try:
+            import redis as _redis
+            r = _redis.Redis(
+                host=os.environ.get("REDIS_HOST", "127.0.0.1"),
+                port=int(os.environ.get("REDIS_PORT", "6379")), db=0,
+                socket_connect_timeout=0.5, socket_timeout=2,
+                decode_responses=True)
+            if r.ping():
+                self._voice_redis = r
+                print("      [语音回听缓存：Redis ✓]")
+        except Exception as exc:             # noqa: BLE001
+            print("      [语音回听缓存：Redis 不可用，退回进程内存（%s）]" % str(exc)[:60])
+            self._voice_redis = None
+
+    def _cache_voice(self, voice, content):
+        """聊天语音进回听缓存：分配 id（写进经历层摘要，刷新/重启后的死气泡
+        凭它复活）。优先 Redis（TTL 24h），不可用退回进程内存（挤最老）。"""
+        vid = uuid.uuid4().hex[:8]
+        voice["id"] = vid
+        payload = json.dumps(dict(data=voice["data"], seconds=voice["seconds"],
+                                  content=content, t=time.time()),
+                             ensure_ascii=False)
+        placed = False
+        try:
+            if self._voice_redis is None:
+                self._voice_redis_connect()
+            if self._voice_redis is not None:
+                self._voice_redis.setex("voice_cache:" + vid,
+                                        self.VOICE_CACHE_TTL, payload)
+                placed = True
+        except Exception:                    # noqa: BLE001
+            self._voice_redis = None         # 连接死了：下次惰性重连
+        if not placed:
+            self._voice_mem[vid] = payload
+            while len(self._voice_mem) > 24:
+                self._voice_mem.popitem(last=False)
+        return vid
+
+    def get_voice_cache(self, vid):
+        vid = str(vid or "")
+        payload = None
+        try:
+            if self._voice_redis is None:
+                self._voice_redis_connect()
+            if self._voice_redis is not None:
+                payload = self._voice_redis.get("voice_cache:" + vid)
+        except Exception:                    # noqa: BLE001
+            self._voice_redis = None
+        if not payload:
+            payload = self._voice_mem.get(vid)
+        if not payload:
+            return dict(error="not-found")
+        v = json.loads(payload)
+        return dict(voice=dict(data=v["data"], seconds=v["seconds"]),
+                    content=v["content"])
 
     def _last_reply_text(self):
         with self.dh.store.lock:
@@ -775,15 +842,19 @@ class ChatServer:
         tone_name = tone_mod.pick_tone(self.dh.affect.state)
         res = self.speak(content, rate=sp["rate"], pitch=sp["pitch"],
                          energy=sp["energy"], tone=tone_name)
+        if "voice" in res:
+            self._cache_voice(res["voice"], content)   # 进回听缓存（内存）
         now = time.time()
         with self.dh.store.lock:
             self._ensure_heard(self.dh.hear(content, speaker="小星", t=now),
                                content, "小星", now)
             snap = mood_snapshot(self.dh)
             if "voice" in res:
-                # 「发过语音」作为经历写入记忆（只记摘要，音频零留存）
+                # 「发过语音」作为经历写入记忆（只记摘要，音频零留存；
+                # id 标记供刷新后的死气泡从内存缓存复活）
                 self.dh.store.add_obs(now, "told", "voice",
-                                      "语音条 %.0f″：%s" % (res["voice"]["seconds"],
+                                      "语音条 %.0f″[%s]：%s" % (res["voice"]["seconds"],
+                                                               res["voice"].get("id", ""),
                                                            content[:60]),
                                       source="小星", rel=1, seg_bnd=0.0)
                 self.dh.store.commit()
@@ -1185,10 +1256,12 @@ class ChatServer:
             except Exception:                          # noqa: BLE001
                 pass
             if voice_payload:
-                # 「发了语音条」作为经历入记忆（只记摘要，音频零留存）
+                # 「发了语音条」作为经历入记忆（只记摘要，音频零留存；
+                # id 标记供刷新后的死气泡从内存缓存复活）
                 dh.store.add_obs(now, "told", "voice",
-                                 "语音条 %.0f″：%s" % (voice_payload["seconds"],
-                                                       (reply or text)[:60]),
+                                 "语音条 %.0f″[%s]：%s" % (voice_payload["seconds"],
+                                                          voice_payload.get("id", ""),
+                                                          (reply or text)[:60]),
                                  source="小星", rel=1, seg_bnd=0.0)
             if late:
                 # 迟到的话也是补答：把打断锚标记成已了结（游移不再提它）
@@ -1398,20 +1471,44 @@ class ChatServer:
                     item["image"] = m.group(1)
                     item["text"] = m.group(2)
             elif r["channel"] == "voice":
-                # 经历层只存摘要（音频零留存）：语音条 3″：内容
-                m = re.match(r"语音条\s*(\d+)\s*″[：:]\s*(.*)", r["payload"], re.S)
+                # 经历层只存摘要（音频零落盘）：语音条 3″[id]：内容；
+                # id 是内存回听缓存的钥匙，刷新后的死气泡凭它复活
+                m = re.match(r"语音条\s*(\d+)\s*″(?:\[([0-9a-f]+)\])?[：:]\s*(.*)",
+                             r["payload"], re.S)
                 if m:
                     item["seconds"] = int(m.group(1))
-                    item["text"] = m.group(2)
+                    item["voice_id"] = m.group(2)
+                    item["text"] = m.group(3)
             out.append(item)
         return dict(history=out)
 
+    def _purge_voice_cache(self):
+        """清空对话时同步清语音回听缓存——缓存只为聊天窗口的展示服务
+        （用户裁决：两者动态相关），窗口都没了缓存就没存在的意义。
+        记忆不受影响：经历层的语音摘要照常保留。"""
+        self._voice_mem.clear()
+        try:
+            if self._voice_redis is None:
+                self._voice_redis_connect()
+            if self._voice_redis is not None:
+                n = 0
+                for k in self._voice_redis.scan_iter(match="voice_cache:*",
+                                                     count=100):
+                    self._voice_redis.delete(k)
+                    n += 1
+                if n:
+                    print("      [清空对话：已同步清掉 %d 条语音回听缓存]" % n)
+        except Exception:                    # noqa: BLE001
+            self._voice_redis = None         # 连接死了：下次惰性重连
+
     def clear_chat(self):
         """清空聊天窗口：经历/记忆/识海一律不动，只把窗口重建的分界时间
-        写进 meta（持久，重启后依然只显示分界之后的对话）。"""
+        写进 meta（持久，重启后依然只显示分界之后的对话）。
+        语音回听缓存同步清——它只为聊天窗口的展示服务（动态相关）。"""
         with self.dh.store.lock:
             self.dh.store.set_meta("chat_window_cleared_at", repr(time.time()))
             self.dh.store.commit()
+        self._purge_voice_cache()
         return dict(ok=True)
 
     def _late_extract(self, text, t, speaker, hear_out):

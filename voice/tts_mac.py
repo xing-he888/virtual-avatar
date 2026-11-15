@@ -62,9 +62,11 @@ elif os.path.isfile(_USER_WAV) and os.path.isfile(_USER_TXT):
     PROMPT_WAV = _USER_WAV
     with open(_USER_TXT, encoding="utf-8") as _f:
         PROMPT_TEXT = _PROMPT_HEADER + _f.read().strip()
+    _PROMPT_IS_USER = True   # 非出厂参考（用户替换或显式指定）——按克隆待遇走
 else:
     PROMPT_WAV = os.path.join(COSYVOICE_DIR, "asset", "zero_shot_prompt.wav")  # 音色参考音频
     PROMPT_TEXT = _PROMPT_HEADER + "希望你以后能够做的比我还好呦。"
+    _PROMPT_IS_USER = False
 
 
 def model_ready():
@@ -187,7 +189,12 @@ class TTS:
 
         self.device = device or pick_device()
         if fp16 is None:
-            fp16 = os.environ.get("VOICE_FP16") == "1" or self.device == "cuda"
+            # 加速设备（cuda/mps）默认半精度：MPS fp32 实测 RTF≈1.8（5 秒
+            # 音频要 9 秒算，2026-11-15 用户报「生成太慢」的量化结论），fp16
+            # 一般能省近半。VOICE_FP16=0 可强制关（个别 MPS 版本 fp16 有
+            # 数值坑时的逃生开关）。
+            fp16 = (os.environ.get("VOICE_FP16") != "0"
+                    and self.device in ("cuda", "mps"))
         self.model = AutoModel(model_dir=MODEL_DIR, fp16=fp16)
         if self.device == "mps":
             try:
@@ -203,6 +210,32 @@ class TTS:
         # 音色/flow 那半边完全相同，所以九个槽共用同一份参考音频编码。
         _register_tone_slots(self.model)
         self._timbre = "default"   # default=自带参考音色 | custom=用户克隆音色
+
+        # 用户替换的默认参考音（data/voice_default.wav 或环境变量）本质上是
+        # 「克隆音色」，必须享受克隆待遇的全部三件：全语气 zero_shot 直出
+        # （instruct2 指令会把克隆音色带偏→音色不对）、跳过音高移调（相位
+        # 声码器小幅移调→电音）、语速归一（参考的节奏会被克隆）。
+        # 教训（2026-11-15 实测）：这三件当初只挂在 use_reference（运行时
+        # 克隆通道）上——参考音挪进默认槽后 _timbre 停在 "default"，试听
+        # （neutral 直出）仍像，聊天（情绪语气+移调）变电音+音色漂移，
+        # 三个修复被静默旁路了整整一天。
+        if _PROMPT_IS_USER:
+            self.model.add_zero_shot_spk(PROMPT_TEXT, PROMPT_WAV, "custom")
+            self._timbre = "custom"
+            try:
+                import soundfile as _sf
+                info = _sf.info(PROMPT_WAV)
+                # 文字稿汉字数（_PROMPT_HEADER 是英文不吃统计）÷ 参考音时长
+                chars = len([c for c in PROMPT_TEXT if "\u4e00" <= c <= "\u9fff"])
+                ref_rate = chars / max(info.duration, 0.5)
+                self._custom_speed = float(
+                    min(1.35, max(1.0, 5.5 / max(ref_rate, 0.5))))
+                self._default_speed = self._custom_speed   # 默认参考的语速系数（use_default 归还用）
+            except Exception:                # noqa: BLE001
+                self._custom_speed = 1.0
+            print("      [默认音色=用户参考（%d 字，语速补偿 ×%.2f）→ 按克隆待遇]"
+                  % (len([c for c in PROMPT_TEXT if "\u4e00" <= c <= "\u9fff"]),
+                     self._custom_speed))
 
         # 预热：MPS 首次推理有惰性初始化——实测加载后头一两次「注册新音色 +
         # 合成」会产出空音频甚至内核报错，先烧一遍合成把管线焐热，之后
@@ -249,8 +282,15 @@ class TTS:
               % (len(prompt_text), self._custom_speed))
 
     def use_default(self):
-        """切回自带音色。克隆槽留在内存里（再启用零成本，文件删了才真没了）。"""
-        self._timbre = "default"
+        """切回默认音色。默认参考音是用户替换的（data/voice_default.wav）时，
+        它本身就是克隆待遇（教训见 __init__）——这里的「默认」只是放弃
+        运行时上传的那条，回到默认参考的克隆通道，不是降级到出厂三件套。"""
+        if _PROMPT_IS_USER:
+            self._timbre = "custom"
+            if getattr(self, "_default_speed", None):
+                self._custom_speed = self._default_speed   # 归还默认参考的语速系数
+        else:
+            self._timbre = "default"
 
     def speak(self, text, out_path="output.wav", rate=1.0, pitch=1.0, energy=1.0,
               tone="neutral"):
@@ -290,13 +330,21 @@ class TTS:
     def _inference(self, text, tone_name, speed):
         """按 tone 选推理通道。
 
-        自带音色：neutral 走 zero_shot，其余走 instruct2 + 预注册语气槽
-        （instruct 真正改 F0/语速/停顿，语气实测远胜整体变速）。
-
-        用户克隆音色：**一律 zero_shot 直出**——instruct2 的指令在克隆音色
-        上会把音色带偏（用户实测：聊天语音不像所选音色），音色保真优先；
-        情绪改由 combine 的 rate/pitch/energy 韵律微调承载（幅度克制）。"""
+        实验（2026-11-15 用户报「音色真实了但完全没感情」）：克隆音色的
+        情绪通道重开 instruct2——语气槽本来就是拿当前参考音（A）注册的，
+        当年毙它是因为音色带偏，但那时参考还不是 A、移调也没禁；现在
+        单独变量重测，音色保真与情感表现让用户耳朵裁决：
+        - neutral：zero_shot 直出（基准声，不变）
+        - 其余语气：instruct2 + 语气槽（指令真正改 F0/语速/停顿）
+        - 音高移调保持禁用（电音源头，不回来）
+        若试听裁决「不像 A」→ 撤销本改动回到全直出。"""
         if self._timbre == "custom":
+            if tone_name != "neutral":
+                return self.model.inference_instruct2(
+                    text, "", PROMPT_WAV,
+                    zero_shot_spk_id=tone_mod.spk_id(tone_name),
+                    stream=False,
+                    speed=min(1.8, speed * getattr(self, "_custom_speed", 1.0)))
             return self.model.inference_zero_shot(
                 text, "", "", zero_shot_spk_id="custom",
                 stream=False, speed=min(1.8, speed * getattr(self, "_custom_speed", 1.0)))

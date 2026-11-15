@@ -112,6 +112,29 @@ CREATE TABLE IF NOT EXISTS calib(
 );
 CREATE INDEX IF NOT EXISTS ix_calib ON calib(scope, key, k, fitted_t);
 
+-- 三观信条账本（成长层第四本账）：只插不改，读时每 key 取最新行。
+-- 为什么不塞 calib：calib.v 是 REAL NOT NULL 装不下信条正文，note 列已被
+-- traits 当行类型标签用（traits.py:96-97，test_growth 靠 note='regress'
+-- 计数）。信条 = 用户明示教的话（user）/ 转述他人（reported）／自己的
+-- 领悟（experience，阶段二才有写入方）。strength∈[0,1] = 信到什么程度；
+-- 0 = 死信条（出口过滤、收回跳过、重教即重收）。每次变动插新行 → 信条
+-- 也有可回放的曲线。锁 UPDATE/DELETE 用触发器（信条是用户自由文本、还要
+-- 做强度扣减，误改破坏面比 calib 大——obs 同款强制，calib 的君子协定不够）。
+CREATE TABLE IF NOT EXISTS creed(
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL,            -- 归一化文本（NFKC+去首尾标点+空白折叠）：去重键
+  text TEXT NOT NULL,           -- 信条原文（净化后 ≤60 字单行）
+  strength REAL NOT NULL,       -- 信的程度 ∈[0,1]
+  source TEXT NOT NULL,         -- user / reported / experience
+  note TEXT,                    -- 本次变动说明（new/reteach/retract:档位）
+  t REAL NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS creed_no_update BEFORE UPDATE ON creed
+BEGIN SELECT RAISE(ABORT, 'creed is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS creed_no_delete BEFORE DELETE ON creed
+BEGIN SELECT RAISE(ABORT, 'creed is append-only'); END;
+CREATE INDEX IF NOT EXISTS ix_creed_key ON creed(key, t);
+
 -- 别名词典：LLM 抽取发现的新实体回写到这里，正则快路下次直接命中
 CREATE TABLE IF NOT EXISTS alias(
   name  TEXT PRIMARY KEY,
@@ -636,11 +659,37 @@ class MemoryStore:
     def calib_latest_t(self, scope, key, k):
         """某键最新行的 fitted_t（没有历史行返回 None）。给写入侧的
         「时间戳只进不退」护栏用：calib_latest 按 fitted_t DESC 取行，
-        回拨时间戳写入的行会被旧行遮蔽、写入静默丢失。"""
+        回拨时间戳写入的行会被旧行遮蔽，读回旧值（子代理审查 P2-1）。"""
         row = self.con.execute(
             "SELECT fitted_t FROM calib WHERE scope=? AND key=? AND k=? "
             "ORDER BY fitted_t DESC, id DESC LIMIT 1", (scope, key, k)).fetchone()
         return row[0] if row else None
+
+    # ------------------------------------------------ 三观信条（成长层第四本账）
+    def creed_insert(self, key, text, strength, source, note="", t=0.0):
+        """插一行信条变动。时间戳只进不退（照 traits 写入侧同款护栏）：
+        「取每 key 最新行」按 t DESC 裁决，回拨写入会被旧行遮蔽、静默丢失。"""
+        prev_t = self.con.execute(
+            "SELECT MAX(t) FROM creed WHERE key=?", (key,)).fetchone()[0]
+        t_eff = max(float(t), float(prev_t)) if prev_t is not None else float(t)
+        self.con.execute(
+            "INSERT INTO creed(key,text,strength,source,note,t) "
+            "VALUES(?,?,?,?,?,?)",
+            (key, text, float(strength), source, note, t_eff))
+
+    def creed_all(self):
+        """全部信条的当前态：每 key 取最新行（平局裁决 t DESC, id DESC，
+        与 calib_latest 同款口径），按 t DESC 返回（近者优先）。含死信条
+        （strength<=0）——出口/收回各自过滤，这里不过滤：账本历史要完整。"""
+        rows = self.con.execute(
+            "SELECT key,id,text,strength,source,note,t FROM creed "
+            "ORDER BY t DESC, id DESC").fetchall()
+        seen, out = set(), []
+        for r in rows:
+            if r["key"] not in seen:
+                seen.add(r["key"])
+                out.append(r)
+        return out
 
     # ------------------------------------------------ 图持久层
     def add_node(self, kind, label, t=None, salience=0.5, ref_table=None, ref_id=None):

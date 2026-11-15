@@ -93,6 +93,10 @@ class Persona:
         self.store = dh.store
         self.traits = Traits(dh.store)
         self.stage = Stage(dh.store)
+        # 三观信条（成长层第四本账）：与特质账同屋檐、分账本——脾气管
+        # 「怎么反应」，信条管「怎么判断」（分家理由见 creed.py 模块头）
+        from .creed import CreedBook
+        self.creed = CreedBook(dh.store)
 
     # ------------------------------------------------ 读出口（兼容旧 Persona）
     def mu(self):
@@ -437,6 +441,13 @@ class Persona:
         if now_lines:
             parts.append("性格现状：" + "；".join(now_lines))
         parts.append("经历塑造现状：" + stg["line"] + "；" + stance + "（信任 %.2f）" % tr)
+        # 三观信条段（成长层第四本账）：有信条才出现——没教过就一个字不多说
+        try:
+            creed_block = self.creed.prompt_block()
+            if creed_block:
+                parts.append(creed_block)
+        except Exception:                        # creed 读不出来不拖垮人格段
+            pass
         narrs = self.store.self_narrs()[:3]
         if narrs:
             parts.append("自我认知：" + "；".join(r[1] for r in narrs))
@@ -499,5 +510,6 @@ class Persona:
                     stage=stg["name"], stage_line=stg["line"],
                     next=stg.get("earned_next"),
                     narrs=[r[1] for r in self.store.self_narrs()],
+                    creeds=self.creed.panel_list(),
                     last_shaped=self.store.get_meta("growth_shaped_at"),
                     md=self.md_path())

@@ -231,6 +231,11 @@ for _ in range(180):
         break
     _time.sleep(0.5)
 app._tts, app._tts_state = stub, "ready"          # 注入：验热切换接线
+if app._tts is not stub:                          # 冷机加载 >90s 时线程晚到覆写
+    app._tts, app._tts_state = stub, "ready"      # 就再压回去一次（审查风险 4：
+    _time.sleep(2)                                # fp16 后冷加载更久，stub 必须赢）
+    if app._tts is not stub:
+        app._tts, app._tts_state = stub, "ready"
 r = app.set_voice_ref({"data": _wav_durl(5), "transcript": "今天天气不错"})
 ok(r == {"ok": True, "on": 1}, "合法参考音收下并启用")
 ok(os.path.isfile(app.voice_ref_path()), "参考音落在库旁 voice_ref.wav（不进 git）")
@@ -247,6 +252,29 @@ ok(app.set_voice_ref({"on": 1, "data": "junk"})["error"] == "transcript",
    "带 data 就走上传路径（脏数据被正常拒，不静默当开关）")
 ok(app.state()["voice_ref"]["on"] == 1, "/api/state 带音色状态（前端设置区读它）")
 app._tts, app._tts_state = None, "untried"        # 还原：别让 stub 泄进别的用例
+
+# ---------------------------------------------------------------- [9] 口径对齐 + 对账回填
+print("\n[9] 记忆计数同口径 + history 对账参数（防刷新丢回复，2026-11-15）")
+# n_facts 与识海星星同口径：识海数 status != 'retracted' 的 fact（含被修正
+# 的旧说法——星图上是暗星）。头栏原来只数 active，用户报告 6 vs 8 对不上
+oid = app.dh.store.add_obs(__import__("time").time(), "told", "text",
+                           "口径对齐测试行", source="用户", rel=1)
+oid2 = app.dh.store.add_obs(__import__("time").time() + 1, "told", "text",
+                            "增量回填测试行", source="小星", rel=1)
+for st_ in ("active", "superseded"):
+    app.dh.store.con.execute(
+        "INSERT INTO fact(entity,predicate,value,valid_from,valid_to,status,"
+        "src_obs,rel,conf,written_t,confirmed_t) "
+        "VALUES('测试实体','测试谓词','%s',1000.0,NULL,?,? ,1,0.9,1000.0,1000.0)"
+        % ("新值" if st_ == "active" else "旧值"), (st_, oid))
+ok(app.state()["n_facts"] >= 2, "n_facts 数到 superseded（与识海星星同口径）")
+ok(app.state()["last_told"] >= oid, "state.last_told = 最近对话 told 的 obs_id")
+h = app.history_data()
+ok(all("oid" in r for r in h["history"]), "history 每行带 oid（对账账本）")
+h2 = app.history_data(after=oid)
+ok(any(r["oid"] == oid2 for r in h2["history"])
+   and all(r["oid"] > oid for r in h2["history"]),
+   "after 参数：只回之后的行（增量回填用）")
 
 app.shutdown()
 print("\n全部通过：%d 项断言" % PASS)

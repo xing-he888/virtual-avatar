@@ -97,13 +97,15 @@ dh/                   心智系统本体（六层，见 ARCHITECTURE.md）
                       core/   七步循环、工作记忆、冲突/慢系统、离线巩固
                       limbic/ 右脑：情绪状态机 + 昼夜节律 + 七面行为调制
                       growth/ 成长层：OCEAN 特质 + 发展阶段 + 塑形引擎 + 信任
+                              + 三观信条（第四本账：你说「记住，做人要诚实」
+                              他郑重收下，带来历与强度随说话，可收回）
                       memory/ 存储/写回/检索/激活图/值等价裁决/问句路由
                       extract/正则 Tier 0 + LLM Tier 1
                       brain/  主图（大脑）：路由策略 + 节点 + 执行器
 web/                  server.py（HTTP 薄层）+ chat_service.py（服务层）+ static/（前端）
 voice/                CosyVoice 封装 + 语气表（tone → instruct 指令）+ 情绪韵律后处理
 vision/               摄像头 → 多模态模型描述
-tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，8 套件 307 项断言）
+tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，9 套件 387 项断言）
 data/                 记忆库（运行时生成，已 gitignore）
 ```
 

@@ -252,6 +252,7 @@ async function send() {
   clearPreview();
   const userRow = addBubble("user", text, { image });
   const th = thinkingBubble();
+  sending += 1;                            // 在途标记：对账回填让位给活请求
   try {
     const r = await fetch("/api/chat", {
       method: "POST",
@@ -259,15 +260,32 @@ async function send() {
       body: JSON.stringify(image ? { text, image } : { text }),
     });
     const data = await r.json();
-    th.row.remove();
+    trackTold(data.user_oid);              // 活请求画的 told 也记账（对账不重不漏）
+    trackTold(data.reply_oid);
+    trackTold(data.voice_oid);
     if (data.error === "llm-failed") {
+      th.row.remove();
       addBubble("xiaoxing", "（调用模型失败：）" + (data.message || "接口异常"),
                 { mood: { emoji: "😔", p: 0, a: 0 } });
-    } else if (data.voice) {
-      // 微信式语音条：音频不落盘，文字进记忆
-      addVoiceBubble(data.voice.seconds, data.voice.data, data.text);
+    } else if (data.voice || data.text_visible === false) {
+      // 纯语音条回合（模型自己选不配文字，2026-11-15）：文字先不上屏——
+      // 语音条由后台合成落库后经对账回填自动补上（微信式体验）。
+      // 思考泡不撤（用户反馈：加载泡闪断像卡死）——它转成「语音在路上」
+      // 的占位，等回填补画了再撤；60 秒兜底防孤儿。
+      if (data.voice) {
+        th.row.remove();
+        addVoiceBubble(data.voice.seconds, data.voice.data, data.text);
+      } else {
+        voiceWaitRow = th.row;
+        th.bubble.innerHTML =
+          '<span class="typing"><i></i><i></i><i></i></span> 🎙 正在说给你听…';
+        setTimeout(() => {                 // 兜底：60s 没等到也撤，不留孤儿泡
+          if (voiceWaitRow === th.row) { th.row.remove(); voiceWaitRow = null; }
+        }, 60000);
+      }
       applyMood(data.mood);
     } else {
+      th.row.remove();
       const b = addBubble("xiaoxing", "", data);
       // 回复延迟里带一点"想想"的停顿：唤醒低时更从容（克制的表达）
       const preDelay = 220 + 260 * Math.max(0, 1 - Math.abs(data.mood.a));
@@ -284,7 +302,8 @@ async function send() {
     if (image) { pendingImage = image; showPreview(image); }
     addBubble("xiaoxing", "（网络异常：" + e.message + "）", { mood: { emoji: "😔", p: 0, a: 0 } });
   }
-  refreshState();
+  sending -= 1;                            // 请求落幕（成/败都算）：本条对账放行
+  refreshState();                          // 顺带对账一次（本条若只有落库没回执也补上）
 }
 
 // ---------- 语音条（微信式，CosyVoice）----------
@@ -449,6 +468,9 @@ async function refreshState() {
   try {
     const r = await fetch("/api/state");
     const s = await r.json();
+    // 对账回填值班：最近的对话 told 超前于已画出的（= 有回复落库但页面
+    // 没画过——典型场景：页面刷新杀掉了在途请求），拉增量补画
+    if (!sending && s.last_told > lastToldId) backfillTold();
     applyMood(s.mood);
     applyUI(s.ui);
     if (s.wander && s.wander.t) {
@@ -686,6 +708,35 @@ async function openGrowth() {
   secT.appendChild(tlist);
   body.appendChild(secT);
 
+  // 三观信条：他郑重收下的道理（你教的 / 听人说的）——成长层第四本账
+  const secC = growSec("三观信条（你教他的，他带着说话）");
+  if (p.creeds && p.creeds.length) {
+    const clist = document.createElement("div");
+    clist.className = "grow-traits";
+    for (const c of p.creeds) {
+      const row = document.createElement("div");
+      row.className = "grow-trait";
+      const name = document.createElement("span");
+      name.className = "grow-tname";
+      name.textContent = "「" + c.text + "」";
+      const note = document.createElement("span");
+      note.className = "grow-tdrift";
+      const SRC_NAME = { user: "你教的", reported: "听人说的",
+                         experience: "他自己悟的" };   // 三分支，防阶段二新来源被错标
+      note.textContent = (SRC_NAME[c.source] || "你教的")
+        + ` · 信 ${c.strength.toFixed(2)}`;   // 水位不是增量，别用带符号的 f2
+      row.append(name, note);
+      clist.appendChild(row);
+    }
+    secC.appendChild(clist);
+  } else {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "还没有——对他说「记住，做人要诚实」这样的大白话道理，他郑重收下一条。";
+    secC.appendChild(hint);
+  }
+  body.appendChild(secC);
+
   // 情绪底色：出厂基线 → 此刻基线（性格 + 昼夜节律——凌晨和傍晚不一样）
   if (p.mu_now) {
     const secM = growSec("情绪底色（性格定基调，昼夜节律微调）");
@@ -792,13 +843,65 @@ $("btnTheme").addEventListener("click", async () => {
     applyUI(cfg);      // 立即换装；setThemeIcon 同步更新 currentBg
   } catch (e) { /* 网络异常：下一拍轮询兜底 */ }
 });
-// 识海必须是独立窗口而不是整页跳转：跳走会掐断进行中的聊天请求，
-// 思考中的回复就丢了（实测踩过）。preventDefault + window.open，
-// 浏览器里是新标签页，桌面端由 main.js 开成独立小窗（单例）。
+// 识海开在聊天窗内的嵌入式面板（2026-11-15 用户裁决：不再开独立窗口）：
+// iframe 承载 /sea——聊天页原地不动，在途请求永远不被掐断，也没有第二
+// 个窗口要管。关闭时清掉 iframe src，three.js 的渲染循环随之停掉。
+function closeSea() {
+  $("seaOverlay").hidden = true;
+  $("seaFrame").src = "about:blank";
+}
 $("btnSea").addEventListener("click", (e) => {
   e.preventDefault();
-  window.open("/sea", "xiaoxingSea", "width=1000,height=740");
+  const ov = $("seaOverlay"), fr = $("seaFrame");
+  if (ov.hidden) {
+    if (!fr.src || fr.src === "about:blank") fr.src = "/sea";
+    ov.hidden = false;
+  } else closeSea();                     // 再点一次 = 收起（开关语义）
 });
+// 面板里 iframe 的「✕ 收起识海」按钮是唯一退出口（sea.html 嵌入模式
+// postMessage 出来）；顶栏不再另设按钮（用户裁决：退出按钮只留一个）
+window.addEventListener("message", (e) => {
+  if (e.origin === location.origin && e.data === "xiaoxing-close-sea") closeSea();
+});
+
+// ---------- 回复对账回填（防复发，2026-11-15） ----------
+// 页面刷新会杀掉在途的回复请求；回复在服务端照样生成完并落库。轮询
+// /api/state 拿 last_told（最近一条对话 told 的 obs_id），和本地「已画出
+// 的最大 told id」对账，超前就拉 ?after= 增量补画——刷新后回复生成完
+// 也会自动出现，不再需要手动刷新才找回。
+let lastToldId = 0;
+const seenTold = new Set();
+let sending = 0;                           // 计数器不是布尔：插话时两轮并发在飞
+                                           // （审查硬伤 3），谁结束都不能放行回填
+let voiceWaitRow = null;                   // 「语音在路上」占位泡（纯语音回合）
+function trackTold(oid) {
+  if (oid == null) return;
+  seenTold.add(oid);
+  if (oid > lastToldId) lastToldId = oid;
+  if (seenTold.size > 600)                 // 水位剪枝（审查风险 7）：回填只取
+    for (const v of seenTold)              // > lastToldId 的行，低位的永不会再
+      if (v <= lastToldId) seenTold.delete(v);   // 被拉到，剪掉防长驻膨胀
+}
+async function backfillTold() {
+  try {
+    const r = await fetch("/api/history?after=" + lastToldId);
+    const s = await r.json();
+    let gotXiaoxing = false;
+    for (const rec of s.history || []) {
+      if (rec.oid != null && seenTold.has(rec.oid)) continue;
+      if (rec.channel === "image") {
+        addBubble("user", rec.text || "（一张图）", { image: "/img/" + rec.image });
+      } else if (rec.role === "user") addBubble("user", rec.text);
+      else if (rec.channel === "voice") addVoiceBubble(rec.seconds || 0, null, rec.text, rec.voice_id);
+      else addBubble("xiaoxing", rec.text, rec);
+      if (rec.role === "xiaoxing") gotXiaoxing = true;
+      trackTold(rec.oid);
+    }
+    // 小星的行落了（语音条或文字降级）＝等待有了结果：撤「语音在路上」
+    // 占位泡。用户自己的新消息不算（别把别人的等待提前结束）
+    if (voiceWaitRow && gotXiaoxing) { voiceWaitRow.remove(); voiceWaitRow = null; }
+  } catch (e) { /* 服务没起：下一拍轮询再试 */ }
+}
 
 // ---------- 入页还原聊天记录 ----------
 // 记录以 obs 落盘（用户/小星 told+text），服务器重启也不丢。
@@ -808,6 +911,10 @@ async function restoreHistory() {
     const r = await fetch("/api/history");
     const s = await r.json();
     for (const rec of s.history || []) {
+      // seenTold 守卫（审查硬伤 2）：入页时 restore 与 backfill 并发赛跑，
+      // 谁先到谁画——已画过的行绝不再画，否则整段历史双画
+      if (rec.oid != null && seenTold.has(rec.oid)) continue;
+      trackTold(rec.oid);                  // 已画出的 told 记账（对账回填的基准线）
       if (rec.channel === "image") {
         // 用户发过的图：缩略图存档在项目 data/images/
         addBubble("user", rec.text || "（一张图）", { image: "/img/" + rec.image });
@@ -1181,4 +1288,15 @@ $("btnVRefReset").addEventListener("click", async () => {
                   : "✗ " + (s.error || "失败"), s.ok);
     openVoiceRefState();
   } catch (e) { vRefNote("✗ 网络异常：" + e.message, false); }
+});
+
+// ---------- 诊断：页面卸载信标 ----------
+// 「聊天切识海回复丢失」的现场仪（2026-11-15）：回复在库里、活页面丢了，
+// 排除法实锤是整页刷新发生在生成中——但触发者不明。pagehide 在刷新/跳转
+// /关窗时都会响，sendBeacon 把时刻送进服务器访问日志，下次复现即定罪。
+window.addEventListener("pagehide", () => {
+  try {
+    navigator.sendBeacon("/api/diag/unload",
+                         JSON.stringify({ t: Date.now(), from: location.href }));
+  } catch (e) { /* 诊断仪不能反过来打扰聊天 */ }
 });

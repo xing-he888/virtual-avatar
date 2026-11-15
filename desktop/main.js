@@ -73,27 +73,18 @@ async function create() {
   });
   win.loadURL(`http://127.0.0.1:${PORT}/`);
   win.on("closed", () => { win = null; });
-  // 识海星图开独立小窗（单例）：聊天页原地不动，思考中的回复不丢。
-  // 子窗口被节流无所谓——星图在后台暗着就行，聊天主窗才需要全速。
-  let seaWin = null;
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.endsWith("/sea")) {
-      return { action: "allow" };
-    }
-    if (seaWin && !seaWin.isDestroyed()) {
-      seaWin.focus();
-      return { action: "deny" };
-    }
-    seaWin = new BrowserWindow({
-      width: 1000, height: 740,
-      title: "识海 · 记忆星图",
-      backgroundColor: "#010104",
-      autoHideMenuBar: true,
-    });
-    seaWin.loadURL(`http://127.0.0.1:${PORT}/sea`);
-    seaWin.on("closed", () => { seaWin = null; });
-    return { action: "deny" };   // 已自己开窗，别让默认流程再开一个
+  // 渲染进程崩溃记录（诊断仪）：页面变空白/内容重置的现场要留档——
+  // 「聊天切识海回复丢失」排查中已知是整页刷新，触发者待下次复现定罪
+  win.webContents.on("render-process-gone", (_e, details) => {
+    try {
+      const fs = require("fs");
+      fs.appendFileSync(path.join(__dirname, "..", "data", "desktop.log"),
+        `${new Date().toISOString()} render-gone: ${JSON.stringify(details)}\n`);
+    } catch (e) { /* 诊断仪不能反过来打断 GUI */ }
   });
+  // 识海已改为聊天窗内嵌面板（2026-11-15 用户裁决：不再开独立窗口）——
+  // 前端用 iframe 承载 /sea，聊天页原地不动。这里的旧 seaWin 单例逻辑
+  // 随之退役；渲染进程崩溃诊断仪保留（见上）。
   if (process.env.XIAOXING_SMOKE) {    // 自动化冒烟：5 秒后自退
     setTimeout(() => app.quit(), 5000);
   }

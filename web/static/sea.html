@@ -19,7 +19,7 @@
   </div>
   <div class="hud-right">
     <div class="mood" id="moodLine">心情：平静</div>
-    <a class="back" href="/">← 回到对话</a>
+    <a class="back" id="backToChat" href="/">← 回到对话</a>
   </div>
 </div>
 
@@ -40,5 +40,20 @@
 
 <script src="/vendor/three.min.js"></script>
 <script src="/sea.js"></script>
+<script>
+// 嵌入模式（识海面板 iframe，2026-11-15）：「回到对话」不再做页面内跳转——
+// 那会让 iframe 自己变成聊天页、外层面板还罩着（用户要点两次才能收起，
+// 实测踩过）。改为通知外层收起整个面板；独立访问 /sea 时保留原跳转行为。
+(function () {
+  if (window.self === window.top) return;          // 独立访问：原样跳转
+  var a = document.getElementById("backToChat");
+  if (!a) return;
+  a.addEventListener("click", function (e) {
+    e.preventDefault();
+    try { window.parent.postMessage("xiaoxing-close-sea", "*"); } catch (err) {}
+  });
+  a.textContent = "✕ 收起识海";                    // 语义变了，文案跟着改
+})();
+</script>
 </body>
 </html>

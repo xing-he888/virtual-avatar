@@ -31,6 +31,7 @@ from dh.llm_bridge import (apply_appraisal, build_system_prompt,
                            llm_route_question, offline_reply,
                            parse_appraisal, register_owner_if_intro)  # noqa: E402
 from dh.core.tick import looks_like_question  # noqa: E402
+from dh.growth import creed as creed_mod      # noqa: E402  三观信条（第四本账）
 from dh.brain import policy as mind_policy   # noqa: E402  主图的路由策略（大脑）
 
 import numpy as np  # noqa: E402
@@ -479,12 +480,20 @@ class ChatServer:
             "name": "send_voice",
             "description": "把一段话以微信语音条的形式发给用户（音频不落盘，点开即听）。"
                            "当用户想听你说话、明确要语音、或你判断此刻发语音更应景时调用；"
-                           "content 写你要说的口语内容（一两句话），调用后不要再输出同样内容的文字。",
+                           "content 写你要说的口语内容（一两句话）。"
+                           "发出去就是纯语音条（屏幕上不显示文字，像微信语音）——"
+                           "把要说的话全部放进 content；这句话里有必须让用户**看**"
+                           "的文字信息（数字、地址、要抄写的内容）时才填 text_visible=true，"
+                           "会额外显示一行你的文字。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "content": {"type": "string",
                                 "description": "要说的口语内容"},
+                    "text_visible": {
+                        "type": "boolean",
+                        "description": "语音条旁是否同时显示一行文字。默认 false=纯语音条；"
+                                       "仅当内容里有必须看的文字信息时填 true"},
                     "tone": {
                         "type": "string",
                         "enum": ["neutral", "happy", "sad", "angry",
@@ -581,7 +590,10 @@ class ChatServer:
         "用户想听你说话、要求发语音、或你判断此刻发语音更应景（比如刚讲了个笑话、"
         "说了句心里话）时，调用它并把要说的口语放进 content；"
         "tone 可选，不填就按你此刻的心气自动定语气。"
-        "调用过就不要再输出相同内容的文字。没有合适时机就不要调用。\n"
+        "发出去就是纯语音条（屏幕上不显示文字，像微信语音）——把要说的话全部"
+        "放进 content，你的文字回复不用再复述一遍；只有这句话里有必须让用户"
+        "**看**的信息（数字、地址、要抄写的内容）时才填 text_visible=true。"
+        "没有合适时机就不要调用。\n"
         "【界面工具】这个聊天窗口是你的身体：set_own_avatar 换你的头像、"
         "set_chat_background 换背景主题、set_presence 调辉光和星空密度。"
         "心情变了、想换个氛围、或者用户夸/嫌弃界面时，可以自己动手改——"
@@ -645,7 +657,8 @@ class ChatServer:
                                          "content": "content 为空，没发出去"})
                             continue
                         pend.append(dict(content=content,
-                                         tone=(args.get("tone") or "").strip()))
+                                         tone=(args.get("tone") or "").strip(),
+                                         text_visible=bool(args.get("text_visible"))))
                         outs.append({"role": "tool", "tool_call_id": tc.id,
                                      "content": "语音条已排入发送队列，这条消息之后发出"})
                     elif tc.function.name == "recall_related":
@@ -755,6 +768,40 @@ class ChatServer:
         self._cache_voice(out, content)    # 进回听缓存（内存）
         return out
 
+    def _bg_voice(self, pending):
+        """后台合成语音条（不挡回话，2026-11-15 用户报「生成语音太慢」）。
+        合成完自己写回听缓存 + 经历层 told + commit——前端的对账回填
+        （state.last_told 对账）会自动把语音条补画到聊天窗。
+        失败降级（审查风险 8）：纯语音回合屏幕上没有文字、文字 told 也
+        没落——合成失败时把要说的内容降级落一条 text told，对账回填会
+        把它补画出来（失败可见，不蒸发）。"""
+        voice = None
+        try:
+            voice = self._send_pending_voice(pending)
+        except Exception as exc:             # noqa: BLE001
+            print("      [后台语音合成失败：%s]" % str(exc)[:120])
+        if not voice:
+            content = ((pending[0].get("content") or "") if pending else "")
+            if content:
+                try:
+                    with self.dh.store.lock:
+                        self.dh.store.add_obs(
+                            time.time(), "told", "text",
+                            "（语音没发出来）" + content[:80],
+                            source="小星", rel=1, seg_bnd=0.0)
+                        self.dh.store.commit()
+                except Exception:            # noqa: BLE001
+                    pass
+            return
+        now = time.time()
+        with self.dh.store.lock:
+            self.dh.store.add_obs(now, "told", "voice",
+                                  "语音条 %.0f″[%s]：%s"
+                                  % (voice["seconds"], voice.get("id", ""),
+                                     (voice.get("content") or "")[:60]),
+                                  source="小星", rel=1, seg_bnd=0.0)
+            self.dh.store.commit()
+
     VOICE_CACHE_TTL = 1 * 3600      # 回听缓存 1 小时，Redis 到期自动弹出清掉
 
     def _voice_redis_connect(self):
@@ -845,29 +892,38 @@ class ChatServer:
         if "voice" in res:
             self._cache_voice(res["voice"], content)   # 进回听缓存（内存）
         now = time.time()
+        reply_oid = voice_oid = None
+        text_visible = "voice" not in res   # 纯语音条回合：文字不上屏不落 told
         with self.dh.store.lock:
-            self._ensure_heard(self.dh.hear(content, speaker="小星", t=now),
-                               content, "小星", now)
+            if text_visible:
+                reply_oid = self._ensure_heard(
+                    self.dh.hear(content, speaker="小星", t=now),
+                    content, "小星", now)["obs_ids"][0]
             snap = mood_snapshot(self.dh)
             if "voice" in res:
                 # 「发过语音」作为经历写入记忆（只记摘要，音频零留存；
-                # id 标记供刷新后的死气泡从内存缓存复活）
-                self.dh.store.add_obs(now, "told", "voice",
+                # id 标记供刷新后的死气泡从内存缓存复活）。语音 told 的
+                # content 就是这条的记忆本体——文字不再单独落一行
+                voice_oid = self.dh.store.add_obs(now, "told", "voice",
                                       "语音条 %.0f″[%s]：%s" % (res["voice"]["seconds"],
                                                                res["voice"].get("id", ""),
                                                            content[:60]),
                                       source="小星", rel=1, seg_bnd=0.0)
                 self.dh.store.commit()
+        uoid = ((hear_out or {}).get("obs_ids") or [None])[0]
         if "voice" not in res:
             rec2 = dict(role="xiaoxing", text="（语音不可用：%s）文字版：%s"
                         % (res.get("message", ""), content), mood=snap,
                         flags=[], sources=[], used_memory=True, stale=False,
                         cited=[], offline=not self.llm.configured(), late=False,
-                        t=time.time())
+                        user_oid=uoid, reply_oid=reply_oid, voice_oid=voice_oid,
+                        text_visible=True, t=time.time())
         else:
             rec2 = dict(role="xiaoxing", text=content, mood=snap, flags=[],
                         sources=[], used_memory=True, stale=False, cited=[],
                         offline=not self.llm.configured(), late=False,
+                        user_oid=uoid, reply_oid=reply_oid, voice_oid=voice_oid,
+                        text_visible=text_visible,
                         voice=res["voice"], t=time.time())
         self.history.extend([dict(role="user", text=text, t=0), rec2])
         return rec2
@@ -1071,6 +1127,13 @@ class ChatServer:
             # trusted 才跳过 LLM 补记，suspect/empty 都要交给 LLM 纠错
             from dh.brain.nodes import _trust
             hear_out["trust"] = _trust(text, dh.qrouter.route(text), dh)
+            # 1.35 三观信条收回（「我收回…」「我改主意了…」）——排在改口
+            # 协议与修正之前：评审①实测「那句X不算数」会被 _retraction_phase1
+            # 先劫走（RETRACT_VERBS 撞车）；信条收回只认「收回/改主意」。
+            rec2 = self._creed_retract_reply(text, t, hear_out=hear_out)
+            if rec2 is not None:
+                self.history.extend([dict(role="user", text=text, t=0), rec2])
+                return rec2
             # 1.4 自报家门：登记属主——「老王是我的朋友」这类连线全靠它
             intro_ack = register_owner_if_intro(dh, text)
             # 1.5 动态记忆修正（用锁内的 hear_out 与 last_cited）
@@ -1081,31 +1144,48 @@ class ChatServer:
                 retr["obs_id"] = (hear_out or {}).get("obs_id")
         if retr is not None and retr.get("needs_llm"):
             retr = self._retraction_finish(text, retr, t)
+        reply = None        # 撤回锚未落地时没有回话——先置 None，防 UnboundLocal
         if corr is None and retr is not None and retr["out"]["grounded"]:
             reply = self._retraction_reply(retr["out"])
+            # 信条双检（独立终审 R2）：改口落地句尾缀带教学（「我是你的主人，
+            # 记住做人要诚实」——实测这句走的就是本分支）不静默蒸发
+            creed_hit = self._creed_teach_quiet(text, hear_out)
+            if creed_hit is not None:
+                reply += "还有，「%s」这句我记进心里了。" % creed_hit["text"]
         if corr is None and retr is not None and reply:
             with dh.store.lock:
-                self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
-                                   reply, "小星", time.time() + 0.01)
+                roid = self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
+                                          reply, "小星",
+                                          time.time() + 0.01)["obs_ids"][0]
                 snap = mood_snapshot(dh)
                 dh.store.commit()
             rec2 = dict(role="xiaoxing", text=reply, mood=snap, flags=[],
                         sources=[], used_memory=True,
                         offline=not self.llm.configured(), stale=False, cited=[],
-                        late=False, t=time.time())
+                        late=False,
+                        user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
+                        reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
             return rec2
         if corr is None and intro_ack is not None:
             reply = intro_ack
+            # 信条双检（独立终审 R2）：自报家门带教学尾缀（「我是你的主人，
+            # 记住做人要诚实」）不能静默蒸发——与 nurture 分支同款拼装
+            creed_hit = self._creed_teach_quiet(text, hear_out)
+            if creed_hit is not None:
+                reply += "还有，「%s」这句我记进心里了。" % creed_hit["text"]
             with dh.store.lock:
-                self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
-                                   reply, "小星", time.time() + 0.01)
+                roid = self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
+                                          reply, "小星",
+                                          time.time() + 0.01)["obs_ids"][0]
                 snap = mood_snapshot(dh)
                 dh.store.commit()
             rec2 = dict(role="xiaoxing", text=reply, mood=snap, flags=[],
                         sources=[], used_memory=True,
                         offline=not self.llm.configured(), stale=False, cited=[],
-                        late=False, t=time.time())
+                        late=False,
+                        user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
+                        reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
             return rec2
         # 1.7 教养指令（「你要更活泼一点」）：直接应答 + 证据落层，
@@ -1114,17 +1194,57 @@ class ChatServer:
                    if getattr(dh, "growth", None) else None)
         if corr is None and nurture is not None:
             reply = nurture["ack"]
+            # 信条双检（评审① 2.4）：混合句（「你要活泼点，做人也要诚实」）
+            # 不能静默丢信条——nurture 回执末尾按同人称口吻拼装一句
+            creed_hit = self._creed_teach_quiet(text, hear_out)
+            if creed_hit is not None:
+                reply += "还有，「%s」这句我记进心里了。" % creed_hit["text"]
             with dh.store.lock:
                 dh.growth.record_nurture(
                     {nurture["trait"]: float(nurture["direction"])}, time.time())
-                self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
-                                   reply, "小星", time.time() + 0.01)
+                roid = self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
+                                          reply, "小星",
+                                          time.time() + 0.01)["obs_ids"][0]
                 snap = mood_snapshot(dh)
                 dh.store.commit()
             rec2 = dict(role="xiaoxing", text=reply, mood=snap, flags=[],
                         sources=[], used_memory=False,
                         offline=not self.llm.configured(), stale=False, cited=[],
-                        late=False, t=time.time())
+                        late=False,
+                        user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
+                        reply_oid=roid, t=time.time())
+            self.history.extend([dict(role="user", text=text, t=0), rec2])
+            return rec2
+        # 1.75 三观信条教学（「记住，做人要诚实」）：郑重收下 + 回执。
+        # 事实层已收走的句子（written 非空）让位——同一句话不进两本账
+        # （效价同款纪律）；混进 nurture 分支的那份已在上面收过，这里只管
+        # nurture 没接住的纯信条句。先判分支再收账：修正句优先（评审①
+        # 定序），别出现「收下了却不告诉你」的静默记账。
+        creed_hit = None
+        if corr is None and nurture is None:
+            creed_hit = self._creed_teach_quiet(text, hear_out)
+        if creed_hit is not None:
+            if creed_hit["source"] == "reported":
+                reply = ("听来的道理也是道理，「%s」我记下了——不过这是"
+                         "转述的，说起来我会讲清楚来源。" % creed_hit["text"])
+            elif creed_hit["action"] == "reteach":
+                reply = ("这条你以前教过我——「%s」现在更信了一分（%.2f）。"
+                         % (creed_hit["text"], creed_hit["strength"]))
+            else:
+                reply = ("这条我郑重记下了：「%s」——这是你教我的，我会照着做。"
+                         % creed_hit["text"])
+            with dh.store.lock:
+                roid = self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
+                                          reply, "小星",
+                                          time.time() + 0.01)["obs_ids"][0]
+                snap = mood_snapshot(dh)
+                dh.store.commit()
+            rec2 = dict(role="xiaoxing", text=reply, mood=snap, flags=[],
+                        sources=[], used_memory=False,
+                        offline=not self.llm.configured(), stale=False, cited=[],
+                        late=False,
+                        user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
+                        reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
             return rec2
         # 1.6 语音条请求的降级路径：langgraph 工具不可用（网关不支持
@@ -1133,9 +1253,14 @@ class ChatServer:
             return self._voice_reply(text, t, hear_out)
         if corr is not None:
             reply = corr["reply"]
+            # 信条双检（独立终审 R2 同根因）：修正句尾缀带信条不静默蒸发
+            creed_hit = self._creed_teach_quiet(text, hear_out)
+            if creed_hit is not None:
+                reply += "还有，「%s」这句我记进心里了。" % creed_hit["text"]
             with dh.store.lock:
-                self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
-                                   reply, "小星", time.time() + 0.01)
+                roid = self._ensure_heard(dh.hear(reply, speaker="小星", t=time.time() + 0.01),
+                                          reply, "小星",
+                                          time.time() + 0.01)["obs_ids"][0]
                 snap = mood_snapshot(dh)
                 dh.store.commit()           # 修正即落盘
             self.last_cited = []
@@ -1144,7 +1269,9 @@ class ChatServer:
                         offline=not self.llm.configured(), stale=False,
                         cited=[], corrected=dict(fact_id=corr["fact_id"],
                                                  changed=corr["changed"]),
-                        late=False, t=time.time())
+                        late=False,
+                        user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
+                        reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
             return rec2
         # 2 快路径：事实问句点查记忆，微秒级（锁内）。
@@ -1184,6 +1311,9 @@ class ChatServer:
                         sources=[s for s in (ans2.sources or [])
                                  if s not in ("用户", "我")],
                         cited=list(ans2.fact_ids))
+        # 纯语音条 or 语音+文字：模型发语音时用 text_visible 自己选（默认纯
+        # 语音，微信式）；非语音回合文字照常显示
+        voice_text_visible = True
         if fast is not None:
             reply, flags, srcs = fast["reply"], fast["flags"], fast["sources"]
             used_memory, stale = True, fast["stale"]
@@ -1226,9 +1356,16 @@ class ChatServer:
                 reply, apr = parse_appraisal(raw)
                 # 情绪先落定（LLM 按性格的评价 -> PAD drive），快照才带上它
                 apply_appraisal(dh, apr, text, already_sourced=val_sourced)
-                # 语音在 appraisal 之后合成：这一轮的 PAD（进而语气）才算得准。
-                # 旧顺序是先合成再 apply_appraisal，语音用的永远是上一轮的情绪。
-                voice_payload = self._send_pending_voice(pending)
+                # 语音合成不挡回话（2026-11-15 用户报「生成语音太慢」的解法）：
+                # 文字先回，合成挪后台线程——好了写回听缓存 + 经历层 told，
+                # 前端的对账回填机制会自动把语音条补画出来（凭 voice_id 从
+                # Redis 复活）。语气的准头不受影响：合成用的 PAD 在这一刻已落定。
+                voice_payload = None
+                if pending:
+                    threading.Thread(target=self._bg_voice, args=(pending,),
+                                     daemon=True).start()
+                # 模型的选择：纯语音条（默认）还是语音+一行文字
+                voice_text_visible = any(p.get("text_visible") for p in pending)
                 flags, srcs, used_memory, stale = [], [], True, False
                 self.last_cited = []
         else:
@@ -1240,10 +1377,16 @@ class ChatServer:
             self.last_cited = []              # LLM 路径没有确切引用锚
         late = self._chat_epoch != my_epoch    # 答话期间用户又说了新话
         # 4 自己说的话也记 + 识海点亮 + 落盘（锁内）
+        voice_oid = None                    # 语音条 told 的 obs_id（无语音则 None）
         with dh.store.lock:
             now = time.time()
             hear_out_reply = None
-            if reply:
+            # 纯语音条回合：文字不上屏也不单独落 told——语音 told 的摘要
+            # （content[:60]）就是这条经历的记忆本体（评审口径：发语音就
+            # 语音，别在前面再挂一句字）。取舍：模型若在文字里写了语音
+            # 之外的额外内容，会随纯语音形态一起不进记忆——提示词已引导
+            # 它把要说的话全放进语音 content。
+            if reply and voice_text_visible:
                 hear_out_reply = self._ensure_heard(
                     dh.hear(reply, speaker="小星", t=now + 0.01),
                     reply, "小星", now + 0.01)
@@ -1258,7 +1401,7 @@ class ChatServer:
             if voice_payload:
                 # 「发了语音条」作为经历入记忆（只记摘要，音频零留存；
                 # id 标记供刷新后的死气泡从内存缓存复活）
-                dh.store.add_obs(now, "told", "voice",
+                voice_oid = dh.store.add_obs(now, "told", "voice",
                                  "语音条 %.0f″[%s]：%s" % (voice_payload["seconds"],
                                                           voice_payload.get("id", ""),
                                                           (reply or text)[:60]),
@@ -1278,9 +1421,16 @@ class ChatServer:
             dh.save_affect()           # 情绪状态+墙钟锚持久化（隔夜衰减靠它）
             dh.store.commit()          # 消息即落盘（commit 后 PASSIVE checkpoint）
         offline = not self.llm.configured()
+        # oids 给前端对账：活页面和刷新后的页面都把画过的 told 记在账上，
+        # 轮询发现 state.last_told 超前就回填缺口——刷新杀掉在途请求后，
+        # 回复生成完也能自动补上（2026-11-15「切识海丢回复」的防复发）
         rec2 = dict(role="xiaoxing", text=reply, mood=snap, flags=flags,
                     sources=srcs, used_memory=used_memory, offline=offline,
                     stale=stale, cited=list(self.last_cited), late=late,
+                    user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
+                    reply_oid=((hear_out_reply or {}).get("obs_ids") or [None])[0],
+                    voice_oid=voice_oid,
+                    text_visible=voice_text_visible,
                     deferred=deferred, voice=voice_payload, t=time.time())
         self.history.extend([dict(role="user", text=text, t=0), rec2])
         # LLM 补记：正则没抽出事实、但句子可能有信息 -> 后台抽取（不阻塞回复）
@@ -1448,23 +1598,105 @@ class ChatServer:
             hear_out["obs_ids"] = [oid]
         return hear_out
 
-    def history_data(self):
+    # ------------------------------------------------ 三观信条（第四本账）
+    def _creed_teach_quiet(self, text, hear_out):
+        """信条教学检测 + 收账（无回执）。事实层已收走（written 非空）让位；
+        growth/creed 不可用（裸测试环境）静默 None。
+        锁纪律（评审②硬伤）：creed 写库必须持锁——空闲巩固线程会并发碰库；
+        RLock 可重入，从 1.35 锁内嵌套调用不受影响。"""
+        book = getattr(getattr(self.dh, "growth", None), "creed", None)
+        if book is None:
+            return None
+        try:
+            with self.dh.store.lock:
+                return book.teach(text, time.time(),
+                                  already_fact=bool((hear_out or {}).get("written")))
+        except Exception:                        # 信条收不进不拖垮聊天
+            return None
+
+    def _creed_retract_reply(self, text, t, hear_out=None):
+        """信条收回：意图识别 → 匹配 → 扣强度 → 诚实回执。
+
+        五条诚实纪律（两轮评审定稿）：无匹配仅在**裸收回句**时列单问询
+        （长句让位给正常聊天/事实改口——评审②：泛收回句不能劫话头），
+        且零变更；多命中=不猜、列候选（含模糊档）；已死信条跳过（不给
+        「已收回」的假回执）；否定式（我不想收回）不触发；本来就没有
+        信条时不接话。返回 rec2 或 None（非收回句）。
+        rec2 带 user_oid/reply_oid（审查代理硬伤 1）：收回回执也是对话
+        的一行，不记账就会被对账回填重画一遍。"""
+        book = getattr(getattr(self.dh, "growth", None), "creed", None)
+        if book is None or not creed_mod.has_retract_intent(text):
+            return None
+        try:
+            with self.dh.store.lock:             # 收账持锁（同 teach）
+                res = book.retract(text, t)
+        except Exception:                        # 账本读不动就别抢话头
+            return None
+        if res.get("ambiguous"):
+            reply = ("这几条都对得上你的话，收哪条你说一声：「%s」——我不猜。"
+                     % "」「".join(res["ambiguous"]))
+        elif res.get("matched") is not None:
+            m, tier = res["matched"], res["tier"]
+            if res["new"] <= 0:
+                reply = ("好，「%s」这条我不再当信条了——你收回，我就放下。"
+                         % m["text"])
+            elif tier == "fuzzy":
+                reply = ("好，「%s」这条我重新掂量过了：信的程度从 %.2f 降到 "
+                         "%.2f——我说的是这条对吧？认错了你纠正我。"
+                         % (m["text"], res["old"], res["new"]))
+            else:
+                reply = ("好，「%s」这条我重新掂量过了：信的程度从 %.2f 降到 %.2f。"
+                         % (m["text"], res["old"], res["new"]))
+        elif res.get("alive") and len((text or "").strip()) <= 12:
+            reply = ("你教过我这几条：%s——你说的是哪一条？我没敢动。"
+                     % "」「".join(r["text"] for r in res["alive"][:5]))
+        else:
+            return None                          # 零匹配的长句：让位正常聊天
+        with self.dh.store.lock:
+            roid = self._ensure_heard(self.dh.hear(reply, speaker="小星",
+                                                   t=time.time() + 0.01),
+                                      reply, "小星",
+                                      time.time() + 0.01)["obs_ids"][0]
+            snap = mood_snapshot(self.dh)
+            self.dh.store.commit()
+        return dict(role="xiaoxing", text=reply, mood=snap, flags=[],
+                    sources=[], used_memory=False,
+                    offline=not self.llm.configured(), stale=False, cited=[],
+                    late=False,
+                    user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
+                    reply_oid=roid, t=time.time())
+
+    def history_data(self, after=None):
         """聊天记录：直接从经历层 obs 重建（用户/小星的 told 发言、语音条、
         用户发的图片）。服务器重启也不丢——obs 本来就落盘。
-        「清空聊天窗口」只裁这里的视图（meta 分界时间），记忆/识海不动。"""
+        「清空聊天窗口」只裁这里的视图（meta 分界时间），记忆/识海不动。
+        after=obs_id 时只回该 id 之后的行——前端对账回填用（每行带 oid，
+        活页面和刷新后的页面共用同一套去重账）。"""
         with self.dh.store.lock:
             cleared = self.dh.store.get_meta("chat_window_cleared_at")
             cleared = float(cleared) if cleared else None
+            sql = ("SELECT obs_id, source, payload, t, channel FROM obs "
+                   "WHERE kind IN ('told','perceive') AND channel IN ('text','voice','image') "
+                   "AND source IN ('用户','小星')")
+            params = []
+            after_id = None
+            if after:
+                try:
+                    after_id = int(after)    # 非数字（?after=1;DROP 等）当没传——
+                except (TypeError, ValueError):   # 语义无害，不炸连接（审查风险 5）
+                    after_id = None
+            if after_id is not None:
+                sql += " AND obs_id > ?"
+                params.append(after_id)
             rows = self.dh.store.con.execute(
-                "SELECT source, payload, t, channel FROM obs "
-                "WHERE kind IN ('told','perceive') AND channel IN ('text','voice','image') "
-                "AND source IN ('用户','小星') ORDER BY obs_id").fetchall()
+                sql + " ORDER BY obs_id", params).fetchall()
         out = []
         for r in rows:
             if cleared is not None and r["t"] <= cleared:
                 continue
             item = dict(role="user" if r["source"] == "用户" else "xiaoxing",
-                        text=r["payload"], t=r["t"], channel=r["channel"])
+                        text=r["payload"], t=r["t"], channel=r["channel"],
+                        oid=r["obs_id"])
             if r["channel"] == "image":
                 m = re.match(r"\[图片:([^\]]+)\]\s*(.*)", r["payload"], re.S)
                 if m:
@@ -1697,8 +1929,25 @@ class ChatServer:
 
     def _state_locked(self):
         dh = self.dh
+        # 口径对齐（2026-11-15 用户报告「记忆 6 条 vs 识海 8 颗星」）：识海
+        # 星星数的是 status != 'retracted' 的 fact（含被修正的旧说法——星图
+        # 上是暗星），头栏这里原来只数 active，两个数对不上。现在同口径。
         n_active = dh.store.con.execute(
-            "SELECT COUNT(*) FROM fact WHERE status='active'").fetchone()[0]
+            "SELECT COUNT(*) FROM fact WHERE status != 'retracted'").fetchone()[0]
+        # 最近一条对话 told 的 obs_id：前端拿它和「已画出的最后一条」对账，
+        # 差了就回填——页面刷新杀掉在途请求后，回复生成完也能自动补上。
+        # 分界时间过滤（审查风险 6）：清屏后刷新的页面 lastToldId 从 0 起，
+        # 不过滤的话旧最大 id 恒超前 → 每拍空转回填永不收敛
+        cleared = dh.store.get_meta("chat_window_cleared_at")
+        cleared = float(cleared) if cleared else None
+        told_sql = ("SELECT COALESCE(MAX(obs_id), 0) FROM obs "
+                    "WHERE kind='told' AND channel IN ('text','voice','image') "
+                    "AND source IN ('用户','小星')")
+        told_params = []
+        if cleared is not None:
+            told_sql += " AND t > ?"
+            told_params.append(cleared)
+        last_told = dh.store.con.execute(told_sql, told_params).fetchone()[0]
         return dict(mood=mood_snapshot(dh),
                     narrs=[r[1] for r in dh.store.self_narrs()],
                     wander=self.last_wander,
@@ -1708,6 +1957,7 @@ class ChatServer:
                     ui=self.ui_config(),
                     voice_ref=self.voice_ref_meta(),
                     n_facts=n_active,
+                    last_told=last_told,
                     n_obs=dh.store.obs_count())
 
     # ------------------------------------------------ 联想记忆

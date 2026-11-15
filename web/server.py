@@ -54,13 +54,27 @@ STATIC = os.path.join(HERE, "static")
 POST_ONLY = frozenset(("/api/chat", "/api/settings/test", "/api/correct",
                        "/api/forget", "/api/shutdown",
                        "/api/speak", "/api/clear_chat", "/api/ui",
-                       "/api/avatar", "/api/voice/ref"))
+                       "/api/avatar", "/api/voice/ref", "/api/diag/unload"))
 
 
 def make_handler(app, httpd=None):
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):     # 安静些
-            pass
+        def log_message(self, fmt, *args):
+            # 诊断日志只记三类行（审查建议 9：全量轮询日志一天几万行且无
+            # 轮转）：页面刷新（GET / 与 /sea）、页面卸载信标。其余请求
+            # （4s state 轮询等）静默。
+            try:
+                p = self.path.split("?")[0]
+                keep = ((self.command == "GET" and p in ("/", "/sea"))
+                        or p == "/api/diag/unload")
+                if not keep:
+                    return
+                with open(os.path.join(os.path.dirname(app.store_path),
+                                       "access.log"), "a", encoding="utf-8") as f:
+                    f.write("%s %s\n" % (self.log_date_time_string(),
+                                         fmt % args))
+            except Exception:
+                pass
 
         def _json(self, obj, code=200):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -130,7 +144,10 @@ def make_handler(app, httpd=None):
             elif route == "/api/memories":
                 self._json(app.memories())
             elif route == "/api/history":
-                self._json(app.history_data())
+                # after=obs_id：只回之后的行——前端对账回填用（防刷新丢回复）
+                from urllib.parse import parse_qs, urlparse
+                q = parse_qs(urlparse(self.path).query)
+                self._json(app.history_data(after=(q.get("after") or [None])[0]))
             elif route.startswith("/img/"):
                 # 用户发过的图片缩略图（项目内 data/images/），文件名白名单
                 name = route[len("/img/"):]
@@ -241,6 +258,10 @@ def make_handler(app, httpd=None):
             elif route == "/api/ui":
                 # 小星（或用户）改前端外观：白名单校验+钳制在 set_ui 里
                 self._json(app.set_ui(payload))
+            elif route == "/api/diag/unload":
+                # 页面卸载信标（诊断仪）：刷新/跳转/关窗时前端 pagehide 发来。
+                # body 只记时刻与来源页——落访问日志，与 GET / 对时定触发者
+                self._json(dict(ok=True))
             elif route == "/api/avatar":
                 # 用户换头像：body 是 JSON {"data": "data:image/jpeg;base64,…"}
                 # （前端 canvas 统一重编码成 JPEG——校验与落盘在 set_avatar 里）

@@ -163,6 +163,13 @@
   </div>
 </div>
 
+<!-- 识海面板：聊天窗内嵌（iframe 承载 /sea）——聊天页原地不动，在途请求
+     不被掐断，也不再开第二个窗口（2026-11-15 用户裁决，替代独立小窗）。
+     没有外层顶栏——识海页自带标题与「✕ 收起识海」，退出按钮只有一个 -->
+<div id="seaOverlay" hidden>
+  <iframe id="seaFrame" src="about:blank" title="识海记忆星图"></iframe>
+</div>
+
 <script src="/app.js"></script>
 </body>
 </html>

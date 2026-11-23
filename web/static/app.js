@@ -137,7 +137,8 @@ function addBubble(role, text, extra) {
     if (extra.used_memory) meta.appendChild(chip("src", "用了记忆"));
     if (extra.offline) meta.appendChild(chip("offline", "离线模式"));
     if (extra.corrected) meta.appendChild(chip(extra.corrected.changed ? "ok" : "src",
-        extra.corrected.changed ? "已修正 ✓" : "本来就这么记的"));
+        extra.corrected.changed ? "已修正 ✓"
+          : (extra.doubt ? "存疑 · 等你确认" : "本来就这么记的")));
     if (extra.cited && extra.cited.length === 1) {
       // 引用了恰好一条记忆：给一个当场修正的入口（点后预填修正句）
       const fix = chip("fix", "记错了？");
@@ -464,6 +465,10 @@ function addWanderBubble(w) {
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
+// 模型是否已配置：refreshState 每 4s 刷新一次，调教台拿它做降级文案
+// （没 Key 时解析只能走关键词，这不是用户的错，文案要说明白）
+let llmOn = false;
+
 async function refreshState() {
   try {
     const r = await fetch("/api/state");
@@ -488,6 +493,7 @@ async function refreshState() {
     // 它在 🌱 成长面板的「自我认知」栏和给小星的提示词里继续存在）
     $("stateSub").textContent = `记忆 ${s.n_facts} 条 / 经历 ${s.n_obs} 条`;
     const llm = $("llmState");
+    llmOn = !!s.llm.has_key;
     if (s.llm.has_key) {
       llm.textContent = `模型已配置（…${s.llm.tail} · ${s.llm.model}）`;
     } else {
@@ -603,7 +609,7 @@ function memRow(m) {
   btnRetract.className = "ghost";
   btnRetract.textContent = "撤回";
   btnRetract.onclick = async () => {
-    if (!confirm(`撤回「${m.entity}.${m.predicate} = ${m.value}」？\n从此小星不再提起这条（原话仍在经历层留底）。`)) return;
+    if (!confirm(`撤回「${m.entity}.${m.predicate} = ${m.value}」？\n从此小星不再提起这条（原话仍在经历层留底）。`)) return; // eslint-disable-line
     await fetch("/api/forget", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fact_id: m.fact_id }),
@@ -702,7 +708,17 @@ async function openGrowth() {
     note.textContent = moved
       ? `出厂 ${f2(p.seed[k])} → 现在 ${f2(p.traits[k])} ${drift > 0 ? "↑" : "↓"}`
       : `出厂设定 ${f2(p.seed[k])}`;
-    row.append(name, bar, note);
+    // 卡带来的份额单独标注（card_trait_sum 来自 directive 账本 source=card）
+    const cs = p.card_trait_sum && p.card_trait_sum[k];
+    if (cs) {
+      const tag = document.createElement("span");
+      tag.className = "grow-tcard";
+      tag.textContent = `卡 ${cs > 0 ? "+" : ""}${f2(cs)}`;
+      tag.title = "人设卡带来的性格份额（撕卡会回收）";
+      row.append(name, bar, note, tag);
+    } else {
+      row.append(name, bar, note);
+    }
     tlist.appendChild(row);
   }
   secT.appendChild(tlist);
@@ -821,6 +837,305 @@ async function openGrowth() {
   }
 }
 
+// ---------- 调教台：用大白话教他一个新习惯（第五本账 directive） ----------
+// 两段式：先解析成草案（不落库，存进程内存 + 10 分钟 TTL），用户确认后才
+// 真的落地。为什么不一键直达——解析可能理解错，性格是慢变量，改错了要
+// 花时间去撤；先给用户看一眼成本极低，改错了成本极高。
+const TUNE_TNAME = { O: "开放", C: "尽责", E: "外向", A: "宜人", N: "神经质" };
+const TUNE_FNAME = { talkativeness: "话多话少", patience: "耐性", breadth: "联想宽窄" };
+let tuneDraftId = "";
+
+function openTune(seed) {
+  $("tuneMask").hidden = false;
+  tuneStep(1);
+  if (typeof seed === "string") $("tuneText").value = seed;
+  tuneGuard();
+  $("tuneText").focus();
+  tuneList();
+}
+
+// 切换步骤：三段都是一个 section，靠 [hidden] 显隐（CSS 有配套 [hidden] 规则）
+function tuneStep(n) {
+  for (const i of [1, 2, 3]) $("tuneStep" + i).hidden = (i !== n);
+  if (n === 1) { $("tuneResult").textContent = ""; }
+}
+
+// 输入状态：字符计数 + 「看看他会怎么理解」的可用性 + 无 Key 的降级提示。
+// 降级文案纪律：不说「失败/错误/无法解析」，只说「这次只能按关键词拆」——
+// 用户没做错事，是这台机器没配 Key。
+function tuneGuard() {
+  const t = $("tuneText").value;
+  $("tuneCount").textContent = t.length + " / 400";
+  $("btnTuneTry").disabled = t.trim().length === 0;
+  const off = !llmOn;                 // llmState 轮询里已经算好了「有没有 Key」
+  $("tuneMode").textContent = off ? "（没配 API Key：这次只能按关键词拆）" : "";
+}
+
+async function tuneParse() {
+  const text = $("tuneText").value.trim();
+  if (!text) return;
+  $("btnTuneTry").disabled = true;
+  $("tuneResult").textContent = "他在读你这句话…";
+  let d;
+  try {
+    const r = await fetch("/api/tune/parse", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    d = await r.json();
+  } catch (e) {
+    return tuneFail("（没连上：" + e.message + "）");
+  }
+  if (d.error === "empty") return tuneFail("先写一句你想让他改的地方。");
+  if (d.error === "too-long") return tuneFail("太长了（" + d.got + " 字），一次最多 " + d.limit + " 字。");
+  if (d.error) return tuneFail("（没拆开：" + d.error + "）");
+  tuneDraftId = d.draft_id;
+  $("btnTuneTry").disabled = false;
+  $("tuneResult").textContent = "";
+  tuneRenderDraft(d);
+  tuneStep(2);
+}
+
+function tuneFail(msg) {
+  $("btnTuneTry").disabled = false;
+  const box = $("tuneResult");
+  box.textContent = msg;
+  box.className = "tune-note warn";
+}
+
+// 草案渲染：顺序 = 从确定到不确定。
+// ①说话习惯（下一句就用）②性格（会真的移动，但慢）③分寸（只影响措辞）
+// ④会记进三观信条 ⑤没听懂的（丢掉但显示——静默丢东西是最坏的失败模式）
+function tuneRenderDraft(d) {
+  const body = $("tuneDraftBody");
+  body.innerHTML = "";
+
+  const sec1 = tuneSec("说话习惯", "下一句起生效");
+  if (!d.styles.length) sec1.appendChild(tuneEmpty("这次没拆出说话习惯。"));
+  for (const it of d.styles) {
+    sec1.appendChild(tuneRow(it.rule || it.text, "", it.why));
+  }
+  body.appendChild(sec1);
+
+  const sec2 = tuneSec("性格", "会真的移动，慢慢来");
+  if (!d.traits.length && !d.faces.length) sec2.appendChild(tuneEmpty("这次没动性格。"));
+  for (const t of d.traits) {
+    sec2.appendChild(tuneRow(TUNE_TNAME[t.trait] || t.trait,
+                             f2(t.delta), t.why));
+  }
+  for (const f of d.faces) {
+    sec2.appendChild(tuneRow(TUNE_FNAME[f.face] || f.face,
+                             f2(f.delta), f.why));
+  }
+  body.appendChild(sec2);
+
+  if (d.creeds.length) {
+    const sec3 = tuneSec("会记进三观信条", "说清界限");
+    for (const c of d.creeds) sec3.appendChild(tuneRow("「" + c.text + "」", "", c.why));
+    body.appendChild(sec3);
+  }
+
+  if (d.duplicates && d.duplicates.length) {
+    const sec4 = tuneSec("已经教过的", "不重复记");
+    for (const x of d.duplicates) {
+      const row = tuneRow(x.text || "", "", "");
+      row.className += " tune-dup";
+      sec4.appendChild(row);
+    }
+    body.appendChild(sec4);
+  }
+
+  if (d.unparsed && d.unparsed.length) {
+    const sec5 = tuneSec("没听懂的", "这次先跳过");
+    for (const u of d.unparsed) sec5.appendChild(tuneEmpty("「" + u + "」"));
+    body.appendChild(sec5);
+  }
+
+  const n = d.traits.length + d.faces.length + d.styles.length + d.creeds.length;
+  $("btnTuneCommit").disabled = n === 0;
+  if (n === 0) {
+    $("tuneCommitResult").textContent = "这句话他没拆出能改的地方——换个说法试试？";
+  } else {
+    $("tuneCommitResult").textContent = "";
+  }
+}
+
+function tuneSec(title, tag) {
+  const sec = document.createElement("div");
+  sec.className = "tune-sec";
+  const h = document.createElement("h3");
+  h.textContent = title;
+  if (tag) {
+    const tg = document.createElement("span");
+    tg.className = "tune-tag";
+    tg.textContent = tag;
+    h.appendChild(tg);
+  }
+  sec.appendChild(h);
+  return sec;
+}
+
+function tuneRow(k, v, why) {
+  const row = document.createElement("div");
+  row.className = "tune-row";
+  const a = document.createElement("span");
+  a.className = "tune-k";
+  a.textContent = k;
+  row.appendChild(a);
+  if (v) {
+    const b = document.createElement("span");
+    b.className = "tune-v";
+    b.textContent = v;
+    row.appendChild(b);
+  }
+  if (why) {
+    const q = document.createElement("span");
+    q.className = "tune-q";
+    q.textContent = "「" + why + "」";
+    q.title = why;
+    row.appendChild(q);
+  }
+  return row;
+}
+
+function tuneEmpty(t) {
+  const d = document.createElement("div");
+  d.className = "tune-empty";
+  d.textContent = t;
+  return d;
+}
+
+async function tuneCommit() {
+  if (!tuneDraftId) return;
+  $("btnTuneCommit").disabled = true;
+  $("tuneCommitResult").textContent = "在教他…";
+  let res;
+  try {
+    const r = await fetch("/api/tune/commit", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ draft_id: tuneDraftId }),
+    });
+    res = await r.json();
+  } catch (e) {
+    $("btnTuneCommit").disabled = false;
+    $("tuneCommitResult").textContent = "（没连上：" + e.message + "）";
+    return;
+  }
+  tuneDraftId = "";        // 草案一次性：无论成败都不能再提交
+  if (res.error === "no-such-draft") {
+    $("tuneCommitResult").textContent = "这份草案过期了（10 分钟），再点一次「看看他会怎么理解」。";
+    return;
+  }
+  if (res.error === "draft-expired") {
+    $("tuneCommitResult").textContent = "这份草案过期了（10 分钟），重新解析一次。";
+    return;
+  }
+  if (res.error === "too-many-active") {
+    $("tuneCommitResult").textContent = "生效中的调教已经有 " + res.n_active +
+      " 条（上限 " + res.limit + "）——先在下面撤掉几条再教。";
+    return;
+  }
+  if (res.error) {
+    $("tuneCommitResult").textContent = "（没落地：" + res.error + "）";
+    return;
+  }
+  tuneRenderDone(res);
+  tuneStep(3);
+  tuneList();
+}
+
+// 结果页：说清三件事——哪几条真的生效了、哪几条被钳制顶住了（必须出声）、
+// 哪几条这次跳过。
+function tuneRenderDone(res) {
+  const body = $("tuneDoneBody");
+  body.innerHTML = "";
+  const sec1 = tuneSec("已经教的", "从现在起");
+  const applied = (res.applied || []).filter(a => a.kind !== "clamp");
+  if (!applied.length) sec1.appendChild(tuneEmpty("这次没有落地任何改动。"));
+  for (const a of applied) {
+    const eff = a.effective === "next-reply" ? "下一句起"
+      : a.effective === "clamped" ? "到顶了" : "已生效";
+    sec1.appendChild(tuneRow(a.text || a.kind, eff, ""));
+  }
+  body.appendChild(sec1);
+
+  const clamped = (res.applied || []).filter(a => a.kind === "clamp");
+  if (clamped.length) {
+    const sec2 = tuneSec("到顶了", "改不动更多");
+    for (const c of clamped) sec2.appendChild(tuneEmpty(c.text));
+    body.appendChild(sec2);
+  }
+
+  if (res.skipped && res.skipped.length) {
+    const sec3 = tuneSec("这次跳过的", "");
+    for (const sk of res.skipped) {
+      sec3.appendChild(tuneEmpty((sk.text || sk.kind) + (sk.why ? "（" + sk.why + "）" : "")));
+    }
+    body.appendChild(sec3);
+  }
+
+  if (res.unparsed && res.unparsed.length) {
+    const sec4 = tuneSec("没听懂的", "这次先跳过");
+    for (const u of res.unparsed) sec4.appendChild(tuneEmpty("「" + u + "」"));
+    body.appendChild(sec4);
+  }
+}
+
+// 生效中列表：每行可撤。已收回/到期的也列（opacity 压暗），因为「为什么
+// 他现在不这么说了」和「他从来这么说过」是两件事。
+async function tuneList() {
+  const box = $("tuneActive");
+  let d;
+  try {
+    d = await (await fetch("/api/tune")).json();
+  } catch (e) {
+    box.textContent = "（没读到：" + e.message + "）";
+    return;
+  }
+  const rows = d.tunes || [];
+  box.innerHTML = "";
+  if (!rows.length) {
+    box.appendChild(tuneEmpty("还没教过什么。"));
+    return;
+  }
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = "tune-item" + (r.live ? "" : " tune-off");
+    const txt = document.createElement("span");
+    txt.className = "tune-it-text";
+    txt.textContent = r.text || r.key || "（空）";
+    txt.title = r.text || "";
+    row.appendChild(txt);
+    const st = document.createElement("span");
+    st.className = "tune-it-state";
+    st.textContent = r.live ? "生效中"
+      : (r.state === "retired" ? "已收回"
+        : (r.state === "expired" ? "已到期" : r.state));
+    row.appendChild(st);
+    if (r.live) {
+      const btn = document.createElement("button");
+      btn.className = "ghost";
+      btn.textContent = "撤";
+      btn.title = "停止继续教这条（已经长出来的部分撤不回来）";
+      btn.onclick = () => tuneRevoke(r.id, btn);
+      row.appendChild(btn);
+    }
+    box.appendChild(row);
+  }
+}
+
+async function tuneRevoke(id, btn) {
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/tune/revoke", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    await r.json();
+  } catch (e) { /* 下一拍刷新兜底 */ }
+  tuneList();
+}
+
 $("btnSettings").addEventListener("click", openSettings);
 $("btnClose").addEventListener("click", () => { $("mask").hidden = true; });
 $("btnSave").addEventListener("click", saveSettings);
@@ -829,6 +1144,148 @@ $("btnMem").addEventListener("click", openMemories);
 $("btnMemClose").addEventListener("click", () => { $("memMask").hidden = true; });
 $("btnGrowth").addEventListener("click", openGrowth);
 $("btnGrowClose").addEventListener("click", () => { $("growMask").hidden = true; });
+// 调教台：入口在成长面板底部（语义归属：结果是他变了，不是界面变了）
+$("btnTune").addEventListener("click", () => { openTune(); });
+$("btnTuneClose").addEventListener("click", () => { $("tuneMask").hidden = true; });
+$("btnTuneBack").addEventListener("click", () => { tuneStep(1); });
+$("btnTuneTry").addEventListener("click", tuneParse);
+$("btnTuneCommit").addEventListener("click", tuneCommit);
+$("btnTuneDone").addEventListener("click", () => { $("tuneMask").hidden = true; });
+$("tuneText").addEventListener("input", tuneGuard);
+
+// ---------- 人设卡：整段角色扮演底稿（第六本账） ----------
+// 与调教台的分工：微调（说话短一点）走调教台；一整张人格设定（姓名/
+// 性格/长相/故事梗概，网上的角色扮演模板那种）走这里。覆盖式替换，
+// 立即生效（下一轮 LLM 的 system prompt 就带上），随时撕掉恢复出厂。
+// 存 meta 键 persona_card——单张卡没有 append-only 诉求，覆盖即替换。
+function openCard() {
+  $("cardMask").hidden = false;
+  cardStep(1);
+  cardGuard();
+  $("cardText").focus();
+  cardNow();
+}
+
+function cardStep(n) {
+  for (const i of [1, 2]) $("cardStep" + i).hidden = (i !== n);
+  if (n === 1) { $("cardResult").textContent = ""; }
+}
+
+function cardGuard() {
+  const t = $("cardText").value;
+  $("cardCount").textContent = t.length + " / 2000";
+  $("btnCardTry").disabled = t.trim().length === 0;
+}
+
+// 当前生效的卡（进面板就刷一次）
+async function cardNow() {
+  const box = $("cardNow");
+  box.textContent = "…";
+  try {
+    const r = await fetch("/api/persona/card");
+    const c = await r.json();
+    if (!c) { box.textContent = "（没有生效的人设卡——他现在是出厂人格）"; return; }
+    box.innerHTML = "";
+    if (c.sections && c.sections.length) {
+      for (const s of c.sections) {
+        const sec = document.createElement("span");
+        sec.className = "card-sec";
+        const b = document.createElement("b");
+        b.textContent = "【" + s.key + "】";
+        sec.appendChild(b);
+        sec.appendChild(document.createTextNode(s.text));
+        box.appendChild(sec);
+      }
+    } else {
+      box.textContent = (c.text || "").slice(0, 200);
+    }
+    const meta = document.createElement("span");
+    meta.className = "hint";
+    meta.textContent = " ——" + c.n + " 字，下一轮对话起生效";
+    box.appendChild(meta);
+  } catch (e) { box.textContent = "（还没连上，稍后再看）"; }
+}
+
+async function cardSet() {
+  const text = $("cardText").value.trim();
+  if (!text) return;
+  $("btnCardTry").disabled = true;
+  $("cardResult").textContent = "…";
+  try {
+    const r = await fetch("/api/persona/card", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const res = await r.json();
+    if (res.error === "too-long") {
+      $("cardResult").textContent =
+        "这张卡太长了（" + res.got + " 字，上限 " + res.limit +
+        "）——把最要紧的部分留下就行。";
+      return;
+    }
+    if (res.error) { $("cardResult").textContent = "没收下这张卡，再试一次。"; return; }
+    // 成功：给确认页（他读懂了哪些字段）
+    const body = $("cardDraftBody");
+    body.innerHTML = "";
+    const head = document.createElement("div");
+    head.className = "tune-note ok";
+    head.textContent = res.replaced
+      ? "换好了（替换了旧卡 " + res.prev_n + " 字）。下一轮对话起他就按这张卡来。"
+      : "收好了。下一轮对话起他就按这张卡来。";
+    body.appendChild(head);
+    for (const s of (res.sections || [])) {
+      const row = document.createElement("div");
+      row.className = "tune-row";
+      const k = document.createElement("span");
+      k.className = "tune-k"; k.textContent = "【" + s.key + "】";
+      const v = document.createElement("span");
+      v.className = "tune-v"; v.textContent = s.text;
+      row.appendChild(k); row.appendChild(v);
+      body.appendChild(row);
+    }
+    if (!(res.sections || []).length) {
+      const q = document.createElement("div");
+      q.className = "tune-q";
+      q.textContent = "原文会整段给他，他照着演（没有【】分段也能用）。";
+      body.appendChild(q);
+    }
+    if (res.hint) {
+      const h = document.createElement("div");
+      h.className = "hint"; h.textContent = res.hint;
+      body.appendChild(h);
+    }
+    $("cardText").value = "";
+    cardGuard();
+    cardStep(2);
+    cardNow();
+  } catch (e) {
+    $("cardResult").textContent = "（没连上，稍后再试）";
+  } finally {
+    $("btnCardTry").disabled = $("cardText").value.trim().length === 0;
+  }
+}
+
+async function cardClear() {
+  try {
+    const r = await fetch("/api/persona/card/clear", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const res = await r.json();
+    $("cardResult").textContent = res.removed
+      ? "撕掉了。他恢复出厂人格——但已经长出来的性格不会回退，那部分是他自己的。"
+      : "本来就没有生效的卡。";
+    cardNow();
+  } catch (e) { $("cardResult").textContent = "（没连上，稍后再试）"; }
+}
+
+$("btnCard").addEventListener("click", openCard);
+$("btnCardClose").addEventListener("click", () => { $("cardMask").hidden = true; });
+$("btnCardTry").addEventListener("click", cardSet);
+$("btnCardClear").addEventListener("click", cardClear);
+$("btnCardDone").addEventListener("click", () => { $("cardMask").hidden = true; });
+$("cardText").addEventListener("input", cardGuard);
+
 // 白底/黑底切换：简白(deepspace) ↔ 墨黑(ink)，走小星自己的 /api/ui 通道，
 // 偏好落 meta 全端同步（桌面版下一拍跟随）。
 // 响应里就是解析好的全套主题——立即 applyUI，不等 4 秒一轮的状态轮询
@@ -927,8 +1384,26 @@ async function restoreHistory() {
 
 // ---------- 清空聊天窗口 ----------
 // 只清视图 + 记分界时间（持久）；记忆/识海/经历一律不动。
+// 不用 confirm()：部分环境（微信内置浏览器/无头/扩展注入页）会把原生
+// confirm 静默拒掉返回 false——点了按钮就像没点（2026-11-21 用户实测）。
+// 改成双击确认：第一次点变「再点一次确认」，3 秒没点第二下就还原。
+let _clearArmed = 0;
 async function clearChat() {
-  if (!confirm("清空聊天窗口？\n记忆和识海不受影响——小星依然记得聊过的内容。")) return;
+  const btn = $("btnClear");
+  if (Date.now() - _clearArmed > 3000) {          // 未武装：第一击
+    _clearArmed = Date.now();
+    btn.title = "再点一次确认清空（记忆不受影响）";
+    btn.classList.add("danger-armed");
+    setTimeout(() => {
+      _clearArmed = 0;
+      btn.title = "清空聊天窗口（记忆和识海不动）";
+      btn.classList.remove("danger-armed");
+    }, 3000);
+    return;
+  }
+  _clearArmed = 0;
+  btn.title = "清空聊天窗口（记忆和识海不动）";
+  btn.classList.remove("danger-armed");
   try {
     await fetch("/api/clear_chat", { method: "POST", body: "{}" });
   } catch (e) { /* 服务没起也照常清视图 */ }

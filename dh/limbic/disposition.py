@@ -159,14 +159,34 @@ def disposition(dh, surprise=0.0, attention=1.0):
     ⚠ 叠加后必须重算 mode/label：defer/terse/elaborate 的腿路读的是
     mode 而不是 talkativeness 数值——子代理审查 P2-2 实证过，只在
     __init__ 里算一次的话，性格偏置对控制流零生效（「漂了看得见」
-    对 E 通道是空头支票）。"""
+    对 E 通道是空头支票）。
+
+    分两段取而不是改 face_bias()：段①是性格派生的慢偏置（0.45/0.30/0.25
+    系数有实测推导，见 Persona.face_bias 的 docstring），段②是用户调教
+    直给的偏置（第五本账 directive）。混进一个函数会让那段推导立刻失准；
+    分两段相加，语义上也是两件事——「他这个人天生多话」vs「用户让他少说」。
+
+    两段之后**必须**再重算一次 mode/label（同一处纪律，段②同样会跨过
+    阈值，比如用户让他少说话把 talkativeness 压到 0.30 以下 → defer 腿）。"""
     d = Disposition(dh.affect.state, surprise=surprise, attention=attention)
     g = getattr(dh, "growth", None)
     if g is not None:
+        # ---- 段①：性格（经历塑形的结果）
         b = g.face_bias()
         d.talkativeness = _clip(d.talkativeness + b.get("talkativeness", 0.0))
         d.patience = _clip(d.patience + b.get("patience", 0.0))
         d.breadth = _clip(d.breadth + b.get("breadth", 0.0), 0.6, 1.5)
+        # ---- 段②：调教（用户显式指令，立即生效）
+        fb = getattr(g, "face_directive", None)
+        if fb is not None:
+            try:
+                tb = fb() or {}
+            except Exception:                    # noqa: BLE001
+                tb = {}
+            if tb:
+                d.talkativeness = _clip(d.talkativeness + tb.get("talkativeness", 0.0))
+                d.patience = _clip(d.patience + tb.get("patience", 0.0))
+                d.breadth = _clip(d.breadth + tb.get("breadth", 0.0), 0.6, 1.5)
         d.mode = d._mode()
         d.label = d._label()
     return d

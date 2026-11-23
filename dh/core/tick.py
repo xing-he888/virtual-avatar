@@ -104,6 +104,9 @@ class DigitalHuman:
         self.idle_since = None
         self.debug = debug
         self.log = []
+        self.LOG_CAP = 600          # 上限对齐 AffectSystem.log（情绪 log 同款
+                                    # 截断）：ask/tick 每次一条，不封顶会随
+                                    # 服务运行天数线性涨（每条 ~1KB dict）
         # 谓词注册：多值必须是谓词自带的属性，不能全局设阈值 [STORE §2]
         for pred, multi in (("电话", 0), ("备用电话", 1), ("工作单位", 0),
                             ("科室", 0), ("住址", 0), ("病情", 0)):
@@ -239,7 +242,7 @@ class DigitalHuman:
         # 之前这里写死 ans.phrase()，于是「没底气」这件事在快路径上不存在。
         phrased = ans.phrase(directness=disposition(self).directness)
         rec["answer"] = phrased
-        self.log.append(rec)
+        self._log_append(rec)
         return ans, phrased, diag
 
     def idle(self, t=None, rng=None):
@@ -321,8 +324,15 @@ class DigitalHuman:
                 f for f in out["facts"] if f["key"].split("|", 1)[1]
                 .startswith("关系."))
             rec["relations_retracted"].extend(out.get("relations_retracted") or [])
-        self.log.append(rec)
+        self._log_append(rec)
         return rec
+
+    def _log_append(self, rec):
+        """log 尾部截断：只保留最近 LOG_CAP 条（调试可见性不受影响，
+        内存不随服务运行天数线性涨）。"""
+        self.log.append(rec)
+        if len(self.log) > self.LOG_CAP:
+            del self.log[:len(self.log) - self.LOG_CAP]
 
     def _appraise(self, valence, novelty, agency=None, controllability=None):
         """把一次经历评成 PAD 增量。

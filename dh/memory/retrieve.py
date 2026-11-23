@@ -75,6 +75,8 @@ class Answer:
 
 
 class Retriever:
+    VAL_CACHE_CAP = 20000      # 效价缓存条数上限（超过全清重算——值可重算，无风险）
+
     def __init__(self, store, embed_fn=None, S=None, sigma=None, graph=None):
         self.store = store
         self.embed_fn = embed_fn
@@ -245,7 +247,7 @@ class Retriever:
         """时间路候选（事实层）：按时间核权重取最近 n 条（「上次」「那天」）。"""
         rows = self.store.con.execute(
             "SELECT fact_id, written_t FROM fact "
-            "WHERE status != 'retracted' ORDER BY written_t DESC LIMIT ?",
+            "WHERE status NOT IN ('retracted','rejected') ORDER BY written_t DESC LIMIT ?",
             (n * 3,)).fetchall()
         if not rows or t_now is None:
             return []
@@ -561,6 +563,10 @@ class Retriever:
         if cache is None:
             cache = self._val_cache = {}
         if fact_id not in cache:
+            # 封顶防御：条目与库内 fact 数同阶（每条一个 float），正常几百
+            # 量级；若库被批量灌入（导入/爬取），不封顶会随库无界涨。
+            if len(cache) >= self.VAL_CACHE_CAP:
+                cache.clear()            # 简单全清：值可随时重算，无正确性风险
             row = self.store.fact_row(fact_id)
             val = 0.0
             if row is not None:

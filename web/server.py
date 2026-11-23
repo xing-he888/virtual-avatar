@@ -54,7 +54,11 @@ STATIC = os.path.join(HERE, "static")
 POST_ONLY = frozenset(("/api/chat", "/api/settings/test", "/api/correct",
                        "/api/forget", "/api/shutdown",
                        "/api/speak", "/api/clear_chat", "/api/ui",
-                       "/api/avatar", "/api/voice/ref", "/api/diag/unload"))
+                       "/api/avatar", "/api/voice/ref", "/api/diag/unload",
+                       # 调教台（第五本账）：GET /api/tune 是列表，
+                       # parse/commit/revoke 都是写路径
+                       "/api/tune/parse", "/api/tune/commit", "/api/tune/revoke",
+                       "/api/persona/card", "/api/persona/card/clear"))
 
 
 def make_handler(app, httpd=None):
@@ -109,7 +113,9 @@ def make_handler(app, httpd=None):
 
         def do_GET(self):
             route = self.path.split("?")[0]
-            if route in POST_ONLY:
+            # /api/persona/card 双方法：GET 读预览、POST 贴卡（都不删数据，
+            # 语义是「读当前卡 vs 写新卡」，与 /api/tune 的 GET 列表同形态）
+            if route in POST_ONLY and route != "/api/persona/card":
                 self._json(dict(error="method not allowed",
                                 hint="这个接口用 POST"), 405)
                 return
@@ -145,8 +151,7 @@ def make_handler(app, httpd=None):
                 self._json(app.memories())
             elif route == "/api/history":
                 # after=obs_id：只回之后的行——前端对账回填用（防刷新丢回复）
-                from urllib.parse import parse_qs, urlparse
-                q = parse_qs(urlparse(self.path).query)
+                q = parse_qs(urlsplit(self.path).query)
                 self._json(app.history_data(after=(q.get("after") or [None])[0]))
             elif route.startswith("/img/"):
                 # 用户发过的图片缩略图（项目内 data/images/），文件名白名单
@@ -174,6 +179,17 @@ def make_handler(app, httpd=None):
             elif route.startswith("/api/voice/cache/"):
                 # 死气泡回听：从内存缓存取最近的聊天语音（不落盘，重启即清）
                 self._json(app.get_voice_cache(route.rsplit("/", 1)[-1]))
+            elif route == "/api/tune":
+                # 调教账本列表（含已收回/到期；每行带 live 实际生效值）。
+                # panel_list 只读不写，但仍持锁：directive_rows() 走同一个
+                # sqlite 连接，锁外读会看见聊天线程未提交的中间态
+                with app.dh.store.lock:
+                    self._json(app.tune_list())
+            elif route == "/api/persona/card":
+                # 人设卡预览（第六本账）：单 KV 读，持锁同 tune_list 的理由
+                from dh.growth.persona import Persona
+                with app.dh.store.lock:
+                    self._json(Persona(app.dh).card.preview())
             elif route == "/api/persona":
                 from dh.limbic.persona import Persona
                 # snapshot 会经 stage_info() 写 calib（阶段首现/晋升）——
@@ -274,6 +290,22 @@ def make_handler(app, httpd=None):
                                             payload.get("data"),
                                             err=payload.get("err"),
                                             lum=payload.get("lum")))
+            elif route == "/api/tune/parse":
+                # 第一段：解析成草案，不落库。草案住进程内存 + TTL，
+                # 因为账本记事实、草案不是事实（落库=删不掉的垃圾行）
+                self._json(app.tune_parse(payload))
+            elif route == "/api/tune/commit":
+                # 第二段：草案一次性落地（take 即弹出，天然防双击重复提交）
+                self._json(app.tune_commit(payload.get("draft_id")))
+            elif route == "/api/tune/revoke":
+                # 撤销一条（幂等：已撤回/不存在返回 revoked=false，不抛错）
+                self._json(app.tune_revoke(payload.get("id")))
+            elif route == "/api/persona/card":
+                # 贴卡（覆盖式，整段角色扮演底稿）
+                self._json(app.card_set(payload))
+            elif route == "/api/persona/card/clear":
+                # 撕卡（恢复出厂人格，幂等）
+                self._json(app.card_clear())
             elif route == "/api/voice/ref":
                 # 用户克隆音色：{data: wav dataURL, transcript} 或 {on:0/1}，
                 # 校验/落盘/热切换在 set_voice_ref 里（LLM 无此工具，纯用户动作）

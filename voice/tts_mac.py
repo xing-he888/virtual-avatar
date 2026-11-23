@@ -134,6 +134,40 @@ class _MpsFloat64Guard:
         return False
 
 
+class _MpsCacheReleaser:
+    """MPS 专用：每次推理后把分配池还回系统。
+
+    为什么：PyTorch 的 MPS allocator 和 cuda 一样做缓存池（每次合成的峰值
+    tensor 滞留在池里不还 OS），但 CosyVoice 源码只写了 torch.cuda.empty_cache
+    （cosyvoice/cli/model.py:241/:393），MPS 侧永远不清——实测跑一天后
+    Malloc Large 涨到 1.3GB+（29 块 ≥24MB），进程最高吃 36GB、把 16GB 机器
+    挤进 11GB swap。每次推理完成后 empty_cache 一次即可归还；频率是每句
+    话一次，成本微秒级，不影响合成速度。
+    """
+
+    def __init__(self):
+        import torch
+        self.enabled = (getattr(torch.backends, "mps", None) is not None
+                        and torch.backends.mps.is_available())
+        if self.enabled:
+            try:
+                torch.mps.set_per_process_memory_fraction(
+                    float(os.environ.get("VOICE_MPS_MEM_FRACTION", "0.30")))
+            except Exception as exc:         # noqa: BLE001
+                print(f"      [MPS 内存上限设置失败({exc})，仅靠事后回收]")
+                self.enabled = False
+
+    def release(self):
+        if not self.enabled:
+            return
+        import torch
+        try:
+            torch.mps.empty_cache()          # 缓存池归还 OS
+            torch.mps.synchronize()          # 等待排空（保证归还完成）
+        except Exception:                    # noqa: BLE001
+            pass                             # 清理失败不影响出声
+
+
 def _guard_mps_float64(auto):
     """MPS 专用：给 hift.inference 套上 float64 守卫。"""
     import types
@@ -188,6 +222,7 @@ class TTS:
         from cosyvoice.cli.cosyvoice import AutoModel    # 重导入放惰性：轮询/导入本模块零开销
 
         self.device = device or pick_device()
+        self._mps_cache = _MpsCacheReleaser() if self.device == "mps" else None
         if fp16 is None:
             # 加速设备（cuda/mps）默认半精度：MPS fp32 实测 RTF≈1.8（5 秒
             # 音频要 9 秒算，2026-11-15 用户报「生成太慢」的量化结论），fp16
@@ -324,6 +359,8 @@ class TTS:
             chunks.append(piece["tts_speech"].squeeze(0).cpu().numpy())
         audio = (np.concatenate(chunks).astype("float32") if len(chunks) > 1
                  else chunks[0].astype("float32"))
+        if self._mps_cache is not None:
+            self._mps_cache.release()        # 每次合成后归还 MPS 分配池
         return apply_prosody(audio, self.model.sample_rate,
                              pitch=pitch, energy=energy)
 
@@ -369,7 +406,7 @@ class TTS:
         padding = np.zeros(int(sr * 0.3), dtype="float32")
         audio = np.concatenate([audio, padding])
 
-        print(f"      [生成 {len(chunks)} 段, 共 {len(audio) / sr:.2f} 秒音频]")
+        print(f"      [生成完成, 共 {len(audio) / sr:.2f} 秒音频]")
 
         self._interrupt.clear()
         sd.play(audio, sr)          # 非阻塞，方便随时叫停

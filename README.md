@@ -29,8 +29,9 @@ python main.py
 # 离线演示：六个场景跑通全部记忆/情绪/成长机制（不调任何 API）
 python demo_memory_flow.py
 
-# 全量检验：8 个套件直跑（不调任何 API）
+# 全量检验：10 个套件直跑（不调任何 API）
 .venv/bin/python tests/test_growth.py     # 其余 test_*.py 同款
+.venv/bin/python tests/test_challenge.py  # 质疑门 / 分歧裁决与会话层接线
 ```
 
 右上角 ⚙ 配置 API Key（或 `.env` 写 `ALIYUN_APIKEY`）。**没有 Key 也能用**：
@@ -105,7 +106,7 @@ dh/                   心智系统本体（六层，见 ARCHITECTURE.md）
 web/                  server.py（HTTP 薄层）+ chat_service.py（服务层）+ static/（前端）
 voice/                CosyVoice 封装 + 语气表（tone → instruct 指令）+ 情绪韵律后处理
 vision/               摄像头 → 多模态模型描述
-tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，9 套件 387 项断言）
+tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，10 套件 464 项断言）
 data/                 记忆库（运行时生成，已 gitignore）；access.log/desktop.log
                       是诊断仪的留痕（页面刷新/渲染崩溃），只记诊断事件可随时删
 ```

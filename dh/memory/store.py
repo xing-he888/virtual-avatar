@@ -12,10 +12,12 @@
 性能预期（本机实测口径 [STORE §5]）：点查微秒级、写几十万条/秒、
 20 万条向量暴力扫 5-17 ms —— 所以不引入任何向量库/图库/缓存。
 """
+import ast
 import os
 import sqlite3
 import struct
 import threading
+import time
 
 import numpy as np
 
@@ -54,7 +56,7 @@ CREATE TABLE IF NOT EXISTS fact(
   value     TEXT NOT NULL,
   valid_from REAL NOT NULL,
   valid_to   REAL,              -- NULL = 仍然有效
-  status    TEXT NOT NULL,      -- active / superseded / retracted
+  status    TEXT NOT NULL,      -- active / superseded / retracted / challenged / rejected
   src_obs   INTEGER NOT NULL REFERENCES obs(obs_id),
   rel       INTEGER NOT NULL,
   conf      REAL NOT NULL,
@@ -134,6 +136,47 @@ BEGIN SELECT RAISE(ABORT, 'creed is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS creed_no_delete BEFORE DELETE ON creed
 BEGIN SELECT RAISE(ABORT, 'creed is append-only'); END;
 CREATE INDEX IF NOT EXISTS ix_creed_key ON creed(key, t);
+
+-- 调教账本（成长层第五本账）：只插不改，读时每 key 取最新行。
+-- 为什么不塞 calib：calib.v 是 REAL NOT NULL，只能装一个数；一条调教指令
+-- 同时携带「五维增量 + 行为面偏置 + 说话风格条目」，必须有个 JSON 载荷列。
+-- 为什么不塞 creed：creed.strength 的语义是「信到什么程度」，directive 的
+-- strength 是「生效量」且要按面/维度分解，两者出口用法完全不同
+-- （creed 进价值观段，directive 进特质层 + 行为面 + 措辞段）。
+-- key = 归一化原文 = 去重键（同一句话重说 = restate，强度上调）；
+-- (scope,target) = 作用对象，多条不同 key 命中同一对象时叠加而非互顶。
+-- state 承载「用户意志」（active/retired/expired/superseded），
+-- strength 承载「生效量」——两个正交事实，不能合并成 0：到期≠撤销，
+-- 面板分组/回执/能否续期三处都不一样。
+-- 每次变动插新行 → 调教也有可回放的曲线（何时改的、改前是什么）。
+-- 锁 UPDATE/DELETE 用触发器：本表直接驱动 traits.update 的入参与提示词
+-- 注入位，误改破坏面比 creed 更大。
+CREATE TABLE IF NOT EXISTS directive(
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL,            -- 归一化原文（NFKC+去空白+去首尾标点）：去重键
+  text TEXT NOT NULL,           -- 用户原话（sanitize 后 ≤80 字单行），回执/面板还原用
+  payload TEXT NOT NULL,        -- 结构化载荷 JSON：
+                                --   {"deltas":{"E":0.08},"faces":{"talkativeness":0.05},
+                                --    "styles":["多用短句"],"creed":"做人要诚实"}
+                                -- 解析器输出原样存，读侧不重新解析原文
+  scope TEXT NOT NULL,          -- 主导作用域：trait / face / style / creed / mixed
+  target TEXT NOT NULL,         -- 归一化作用对象：O|C|E|A|N /
+                                --   talkativeness|patience|breadth|directness|focus|mood /
+                                --   style / creed / *
+  strength REAL NOT NULL,       -- 生效强度 ∈[0,1]；0 = 本条不生效（retired/expired）
+  source TEXT NOT NULL,         -- user（手打）/ user_edit（面板改）/ system / expire（到期写入）
+  note TEXT,                    -- new/restate/amend/retract:<档位>/expire/supersede:<新key>
+  t REAL NOT NULL,              -- 变动时刻（墙钟秒）
+  state TEXT NOT NULL,          -- active / retired / expired / superseded（本行声明的处置）
+  expires_t REAL                -- 到期墙钟秒；NULL = 永久
+);
+CREATE TRIGGER IF NOT EXISTS directive_no_update BEFORE UPDATE ON directive
+BEGIN SELECT RAISE(ABORT, 'directive is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS directive_no_delete BEFORE DELETE ON directive
+BEGIN SELECT RAISE(ABORT, 'directive is append-only'); END;
+CREATE INDEX IF NOT EXISTS ix_directive_key ON directive(key, t);
+CREATE INDEX IF NOT EXISTS ix_directive_scope ON directive(scope, target, t);
+CREATE INDEX IF NOT EXISTS ix_directive_live ON directive(state, t);
 
 -- 别名词典：LLM 抽取发现的新实体回写到这里，正则快路下次直接命中
 CREATE TABLE IF NOT EXISTS alias(
@@ -296,7 +339,7 @@ class MemoryStore:
 
     # ------------------------------------------------ 事实写入
     def write_fact(self, entity, predicate, value, t, obs_id, rel=2, conf=0.9,
-                   force_new=False, revive_ok=False):
+                   force_new=False, revive_ok=False, challenge_ok=False):
         """写一条事实。规则 [STORE §2 + 第六阶段传旧话处理]：
 
         单值谓词：写新的、关掉旧的（status=superseded，不删）。
@@ -308,10 +351,26 @@ class MemoryStore:
                                   轮次；φ/back 分析：真实世界不会随便翻回旧值）。
                                   例外：本人亲口宣布变更（revive_ok，如「我换号了」）
                                   且文本带变更信号 -> 复活为新行。
-        返回 (fact_id, action)，action ∈ new / confirm / confirm_old / revive。
+        返回 (fact_id, action)，action ∈ new / confirm / confirm_old / revive /
+        challenged（根深蒂固的信念被推翻，落挂起行等用户裁决）。
         """
         multi = self.is_multi(predicate)
         revived = False
+        # 孤儿 challenged 行回收：状态是 challenged，但 pending 里已经没有对应
+        # 项（meta 被外部清空/损坏）。挂起记录没了就永远裁决不了，这行会卡在
+        # 「任何时刻都不是事实」的悬空态，还会让同值重写命中 confirm_old 直接
+        # 返回——既不挂起也不转正（2026-11-16 探针 p8 实测）。按「没被采信」
+        # 回收成 rejected，valid_to=valid_from 表示从未生效。
+        orphan = self.con.execute(
+            "SELECT fact_id FROM fact WHERE entity=? AND predicate=? "
+            "AND status='challenged'", (entity, predicate)).fetchall()
+        if orphan:
+            live = {p.get("new") for p in self._pending_list()}
+            for r in orphan:
+                if r["fact_id"] not in live:
+                    self.con.execute(
+                        "UPDATE fact SET status='rejected', valid_to=valid_from "
+                        "WHERE fact_id=?", (r["fact_id"],))
         same = self.con.execute(
             "SELECT fact_id,status FROM fact WHERE entity=? AND predicate=? AND value=? "
             "ORDER BY fact_id DESC LIMIT 1", (entity, predicate, value)).fetchone()
@@ -328,6 +387,46 @@ class MemoryStore:
                 self.con.execute("UPDATE fact SET confirmed_t=? WHERE fact_id=?", (t, fid))
                 return fid, "confirm_old"
         if not multi:
+            old = self.con.execute(
+                "SELECT fact_id,value,src_obs,conf,written_t FROM fact "
+                "WHERE entity=? AND predicate=? AND status='active' LIMIT 1",
+                (entity, predicate)).fetchone()
+            # 同一槽位上还有未决分歧，而这次写入不再受质疑门约束
+            # （force_new / revive_ok / 非本人的话 / 复述同一个值）：
+            # 先把那个槽位的分歧封存，绝不留一条悬挂的 challenged 行和脏 pending
+            # （2026-11-16 探针 p2-A 实测：force_new 后 rows 出现
+            # 1 superseded + 2 challenged 悬挂 + 3 active，pending 还指着
+            # 已被 superseded 的 1，确认一次会翻到一条不存在的旧值上）。
+            pend = self.challenge_pending(entity, predicate)
+            if pend is not None:
+                unguarded = (force_new or revive_ok or not challenge_ok
+                             or (old is not None and old["value"] == value))
+                if unguarded:
+                    self.challenge_resolve(False, new_id=pend.get("new"))
+            if (old is not None and challenge_ok and not force_new
+                    and not revive_ok and old["value"] != value
+                    and self._old_entrenched(old, t)):
+                # 独立个体机制一（2026-11-15 用户裁决「不需要无条件相信我」）：
+                # 根深蒂固的信念不秒改——新值以 challenged 状态落行（查询层
+                # status='active' 看不见它），旧值保持 active；用户说「确定」
+                # 才翻转（challenge_resolve），否认/过期 → 新值 rejected。
+                # force_new（「换成/改成」明确变更动词）与本人复活不走此门。
+                # 只管本槽位：别的槽位上还挂着没裁决的分歧，绝不能被这次
+                # 无关写入静默判死（2026-11-16 探针 p7 实测：骗老王电话后
+                # 再骗小李职务，老王那条 pending 被覆盖、谎言直接被 rejected，
+                # 用户连问都没被问过）。
+                stale = self.challenge_pending(entity, predicate)
+                if stale is not None:
+                    self.challenge_resolve(False, new_id=stale.get("new"))
+                cur = self.con.execute(
+                    "INSERT INTO fact(entity,predicate,value,valid_from,valid_to,"
+                    "status,src_obs,rel,conf,written_t,confirmed_t) "
+                    "VALUES(?,?,?,?,NULL,'challenged',?,?,?,?,?)",
+                    (entity, predicate, value, t, obs_id, int(rel), float(conf), t, t))
+                self._set_pending_list(self._pending_list() + [dict(
+                    new=cur.lastrowid, old=old["fact_id"], t=t,
+                    entity=entity, predicate=predicate)])
+                return cur.lastrowid, "challenged"
             self.con.execute(
                 "UPDATE fact SET status='superseded', valid_to=? "
                 "WHERE entity=? AND predicate=? AND status='active'", (t, entity, predicate))
@@ -340,6 +439,167 @@ class MemoryStore:
         return cur.lastrowid, "revive" if revived else "new"
 
     # ------------------------------------------------ 事实查询
+    # 确认名单上限：超过这个条数只保留最近的一批。名单在 _old_entrenched
+    # 里每次单值写入都要查一次，早先版本无上限、每次 ast.literal_eval 全量
+    # 解析，300 条后单次 0.24 ms（2026-11-16 探针 p5 实测），是 O(n) 的。
+    _CONFIRMED_CAP = 200
+
+    def _confirmed_facts(self):
+        """用户明确裁决「确定」过的事实名单（挑战确认的留痕，最近 200 条）。"""
+        memo = getattr(self, "_confirmed_memo", None)
+        if memo is not None:
+            return memo
+        raw = self.get_meta("challenge_confirmed")
+        out = ()
+        if raw:
+            try:
+                v = ast.literal_eval(raw)
+            except (ValueError, SyntaxError):
+                v = ()
+            if isinstance(v, (list, tuple)):
+                out = tuple(int(x) for x in v if isinstance(x, int))
+        self._confirmed_memo = out
+        return out
+
+    def _mark_confirmed(self, fact_id):
+        """记下「用户亲自确认过」这条。追加写尾 = 最近确认的排在最后，
+        超出上限时掐掉最老的——名单只用来判「这条是不是他拍过板」，
+        老到掉出 200 条之外的信念早已被 mention/时间那几路判成根深蒂固。"""
+        lst = [x for x in self._confirmed_facts() if x != int(fact_id)]
+        lst.append(int(fact_id))
+        if len(lst) > self._CONFIRMED_CAP:
+            lst = lst[-self._CONFIRMED_CAP:]
+        self.set_meta("challenge_confirmed", repr(lst))
+        self._confirmed_memo = tuple(lst)   # 写在 set_meta 之后：它会清缓存
+
+    def _old_entrenched(self, old, t):
+        """旧信念是否根深蒂固（写入层挑战判定，独立个体机制一）：这条信念
+        所在的事件被提及 ≥need 次（重复提起=强化——mention 挂在各次发言的
+        obs 上，按事件聚合才是强化次数），或存在 ≥1 天且高置信。
+        need 随信任浮动（机制三）：信任低 → 1 次就算；信任极高 → 3 次起。"""
+        tr = self.calib_latest("growth", "trust", "toward_user")
+        tr = 0.6 if tr is None else float(tr)
+        need = 1 if tr < 0.4 else (3 if tr > 0.75 else 2)
+        ev = self.con.execute("SELECT event_id FROM mention WHERE obs_id=? LIMIT 1",
+                              (old["src_obs"],)).fetchone()
+        m = (self.con.execute("SELECT COUNT(*) FROM mention WHERE event_id=?",
+                              (ev["event_id"],)).fetchone()[0] if ev else 0)
+        if m >= need:
+            return True
+        age = float(t) - old["written_t"]
+        if age >= 86400 and (old["conf"] or 0) >= 0.85:
+            return True
+        # 用户明确裁决过「确定」的事实（challenge_confirmed 名单）：这是他
+        # 亲自拍的板，比任何重复次数都重。确认走的是 challenge_resolve，
+        # 那里不产生新的 obs（新行早就落好了），所以只能靠这张名单记住——
+        # 否则「确认过的值」会变成最脆弱的一条：下一句话就把它顶掉
+        # （2026-11-16 测试 test_challenge [11] 实测）。
+        if old["fact_id"] in self._confirmed_facts():
+            return True
+        # 用户亲口纠正/确认过的事实（obs.channel='correct'）天然根深蒂固：
+        # 这条信念是被「明说」立起来的，不能比闲聊两句话还轻。此前只看
+        # mention 聚合，而修正落行用的是 channel='correct' 的 obs——它不
+        # 产生 mention（hear 抽不到主语就构不成事件），于是「确认过一次的
+        # 事实」反而成了最容易被下一句谎话顶掉的那条（2026-11-16 测试
+        # test_challenge [6] 实测：确认后再骗，挑战门不开，静默改掉）。
+        src = self.con.execute("SELECT channel FROM obs WHERE obs_id=?",
+                               (old["src_obs"],)).fetchone()
+        return src is not None and src["channel"] == "correct"
+
+    # ------------------------------------------------ 未决分歧（多槽）
+    def _pending_list(self):
+        """所有挂起的记忆分歧（一个槽位最多一条）。旧格式是单个 dict，
+        这里兼容读取——升级后第一次写入会把它规整成列表。"""
+        memo = getattr(self, "_pending_memo", None)
+        if memo is not None:
+            return memo
+        raw = self.get_meta("pending_challenge")
+        out = []
+        if raw:
+            try:
+                v = ast.literal_eval(raw)
+            except (ValueError, SyntaxError):
+                v = None
+            if isinstance(v, dict):
+                out = [v]
+            elif isinstance(v, (list, tuple)):
+                out = [dict(x) for x in v if isinstance(x, dict)]
+        self._pending_memo = out
+        return out
+
+    def _set_pending_list(self, lst):
+        lst = [dict(x) for x in lst if isinstance(x, dict)]
+        self.set_meta("pending_challenge", repr(lst))
+        self._pending_memo = lst            # 写在 set_meta 之后：它会清缓存
+
+    def _pending_slot(self, p):
+        """(entity, predicate) of a pending entry. 旧格式没存槽位，回查 fact。"""
+        if p.get("entity") and p.get("predicate"):
+            return (p["entity"], p["predicate"])
+        row = self.con.execute("SELECT entity,predicate FROM fact WHERE fact_id=?",
+                               (p.get("new"),)).fetchone()
+        return (row["entity"], row["predicate"]) if row is not None else (None, None)
+
+    def challenge_pendings(self):
+        """所有挂起的记忆分歧（列表，按挂起先后）。过期清理在调用方做。"""
+        return [dict(p) for p in self._pending_list()]
+
+    def challenge_pending(self, entity=None, predicate=None):
+        """挂起的记忆分歧 dict(new,old,t[,entity,predicate]) 或 None。
+        不带参数返回**最近**一次挂起（提示词/质疑话术都针对它）；
+        带 entity/predicate 则只找那个槽位的未决分歧。"""
+        lst = self._pending_list()
+        if entity is None and predicate is None:
+            return dict(lst[-1]) if lst else None
+        for p in reversed(lst):
+            e, pr = self._pending_slot(p)
+            if e == entity and pr == predicate:
+                return dict(p)
+        return None
+
+    def challenge_resolve(self, confirm, new_id=None):
+        """裁决一条挂起的记忆分歧（独立个体机制一）。
+        new_id 指定裁决哪一条；省略则裁决最近挂起的那条。
+        确认 → 新值转正（active）、旧值 superseded；
+        否认/过期 → 新值 rejected（原话留底、valid_to 落在分歧时刻）、
+        旧值保持 active。
+        返回 dict(entity,predicate,old,new) 或 None（无此挂起）。"""
+        lst = self._pending_list()
+        if not lst:
+            return None
+        idx = len(lst) - 1
+        if new_id is not None:
+            idx = next((i for i, p in enumerate(lst)
+                        if p.get("new") == new_id), -1)
+            if idx < 0:
+                return None
+        ch = lst[idx]
+        # 先摘掉这一条再动行：中途失败也不会留下裁决不掉的档
+        self._set_pending_list([p for i, p in enumerate(lst) if i != idx])
+        new = self.con.execute("SELECT entity,predicate,value FROM fact "
+                               "WHERE fact_id=?", (ch["new"],)).fetchone()
+        old = self.con.execute("SELECT value FROM fact "
+                               "WHERE fact_id=?", (ch["old"],)).fetchone()
+        if new is None or old is None:
+            return None
+        if confirm:
+            self.con.execute("UPDATE fact SET status='superseded', valid_to=? "
+                             "WHERE fact_id=?", (float(ch["t"]), ch["old"]))
+            self.con.execute("UPDATE fact SET status='active', valid_to=NULL "
+                             "WHERE fact_id=?", (ch["new"],))
+            self._mark_confirmed(ch["new"])
+        else:
+            # denied/expired：这条说法从未被采信，也从未成为「历史事实」——
+            # status 用 rejected（不是 retracted：retracted 是**本人改口**的
+            # 语义，回答层会把它当「记着你的更正」端出去，被否认的谎言混进
+            # 去就是给用户看错东西）。valid_to 必须落，否则 value_at 的时间
+            # 区间永远命中它，一次没被相信的谎话会永远留在任意时刻的历史里
+            # （2026-11-16 探针 p1 实测）。
+            self.con.execute("UPDATE fact SET status='rejected', valid_to=? "
+                             "WHERE fact_id=?", (float(ch["t"]), ch["new"]))
+        return dict(entity=new["entity"], predicate=new["predicate"],
+                    old=old["value"], new=new["value"])
+
     def active_values(self, entity, predicate, asof=None):
         """当前生效的值。多值谓词可能多行；单值谓词最多一行。"""
         cond = "AND valid_from<=?" if asof is not None else ""
@@ -351,10 +611,14 @@ class MemoryStore:
 
     def value_at(self, entity, predicate, t):
         """时间旅行：t 那一刻是什么 [STORE §2 问3]。"""
+        # challenged（还没裁决）与 rejected（否认/过期）都不是任何时刻的
+        # 事实：一个是待确认的说法，一个是没被相信的说法，都不能当历史端出来
         return self.con.execute(
             "SELECT fact_id,value,valid_from,valid_to,status,rel,conf,src_obs "
             "FROM fact WHERE entity=? AND predicate=? AND valid_from<=? "
-            "AND (valid_to IS NULL OR valid_to>?) ORDER BY valid_from",
+            "AND (valid_to IS NULL OR valid_to>?) "
+            "AND status NOT IN ('challenged','rejected') "
+            "ORDER BY valid_from",
             (entity, predicate, t, t)).fetchall()
 
     def history(self, entity, predicate):
@@ -499,6 +763,14 @@ class MemoryStore:
         """把 pending 成批送进索引。返回送出条数。"""
         ix = self.vecindex(model)
         if ix is None:
+            # 索引不可用（内存库 / chroma 初始化失败 / 没有嵌入模型）：
+            # pending 永远送不出去，若不封顶会随写入条数无界增长
+            # （每条 ~2-3KB 向量）。硬上限 + 丢最老：检索照旧走 numpy
+            # 暴力扫（pending() 全量在册），丢掉的只是没进 HNSW 的老条目，
+            # 真值仍在 vec 表，索引恢复后 _sync_index 会补齐。
+            total = sum(len(b) for b in self._pending.values())
+            if total > self.PENDING_HARD_CAP:
+                self._drop_oldest_pending(total - self.PENDING_HARD_CAP)
             return 0
         kinds = [kind] if kind else list(self._pending)
         n = 0
@@ -511,6 +783,23 @@ class MemoryStore:
             for rid, _v in rows:
                 bucket.pop(rid, None)
         return n
+
+    PENDING_HARD_CAP = 5000    # 索引不可用时 pending 的总条数上限
+                               # （≈ 5000 × 512 维 fp32 ≈ 10MB，可忽略）
+
+    def _drop_oldest_pending(self, n):
+        """按 kind 轮转丢最老的 pending 条目（dict 保插入序，pop 首元素即最老）。"""
+        dropped = 0
+        kinds = [k for k in self._pending if self._pending[k]]
+        while dropped < n and kinds:
+            for k in list(kinds):
+                bucket = self._pending[k]
+                bucket.pop(next(iter(bucket)), None)
+                dropped += 1
+                if not bucket:
+                    kinds.remove(k)
+                if dropped >= n:
+                    break
 
     def vecindex(self, model=None):
         """当前嵌入模型对应的 Chroma 索引。内存库返回 None（走暴力扫）。"""
@@ -634,6 +923,13 @@ class MemoryStore:
 
     # ------------------------------------------------ 通用元信息
     def set_meta(self, key, value):
+        # 两个高频读的键带内存缓存（_old_entrenched 每次单值写入都要查确认
+        # 名单，pending 每轮对话都要查）。任何写入都让缓存失效，包括测试里
+        # 直接改 meta 篡改时间戳的写法——缓存绝不能比库新。
+        if key == "pending_challenge":
+            self._pending_memo = None
+        elif key == "challenge_confirmed":
+            self._confirmed_memo = None
         self.con.execute(
             "INSERT INTO meta(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -691,6 +987,52 @@ class MemoryStore:
                 out.append(r)
         return out
 
+    # ------------------------------------------------ 调教指令（成长层第五本账）
+    def directive_insert(self, key, text, payload, scope, target, strength,
+                         source, note="", t=0.0, state="active", expires_t=None):
+        """插一行调教变动。时间戳只进不退（照 creed/traits 同款护栏）：
+        「取每 key 最新行」按 t DESC 裁决，回拨写入会被旧行遮蔽、静默丢失。"""
+        prev_t = self.con.execute(
+            "SELECT MAX(t) FROM directive WHERE key=?", (key,)).fetchone()[0]
+        t_eff = max(float(t), float(prev_t)) if prev_t is not None else float(t)
+        cur = self.con.execute(
+            "INSERT INTO directive(key,text,payload,scope,target,strength,"
+            "source,note,t,state,expires_t) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (key, text, payload, scope, target, float(strength), source,
+             note, t_eff, state, expires_t))
+        return cur.lastrowid
+
+    def directive_rows(self):
+        """全部调教行的当前态：每 key 取最新行（平局裁决 t DESC, id DESC，
+        与 calib_latest / creed_all 同款口径），按 t DESC 返回（近者优先）。
+        含已收回/已到期/已被取代的行——账本历史要完整，过滤在出口做。"""
+        rows = self.con.execute(
+            "SELECT id,key,text,payload,scope,target,strength,source,note,t,"
+            "state,expires_t FROM directive ORDER BY t DESC, id DESC").fetchall()
+        seen, out = set(), []
+        for r in rows:
+            if r["key"] not in seen:
+                seen.add(r["key"])
+                out.append(r)
+        return out
+
+    def directive_live(self, now=None):
+        """当前**真正生效**的调教：state='active' 且 strength>0 且未到期。
+
+        key 是归一化原文（同一句话重说 = restate，不是新指令）。
+        expires_t 的判定在**读侧**做——不靠定时器：巩固线程可能几小时
+        不醒（idle_seconds 才触发），靠它在读路径写库会把只读快路径变成
+        写路径。补写终态行由巩固线程 opportunistically 做。"""
+        now = time.time() if now is None else float(now)
+        out = []
+        for r in self.directive_rows():
+            if r["state"] != "active" or r["strength"] <= 0:
+                continue
+            if r["expires_t"] is not None and r["expires_t"] <= now:
+                continue
+            out.append(r)
+        return out
+
     # ------------------------------------------------ 图持久层
     def add_node(self, kind, label, t=None, salience=0.5, ref_table=None, ref_id=None):
         cur = self.con.execute(
@@ -744,12 +1086,25 @@ class MemoryStore:
         now = float(t) if t is not None else _time.time()
         cur = self.con.execute(
             "UPDATE fact SET status='retracted', valid_to=COALESCE(valid_to,?) "
-            "WHERE fact_id=? AND status != 'retracted'", (now, fact_id))
+            "WHERE fact_id=? AND status NOT IN ('retracted','rejected')",
+            (now, fact_id))
         return cur.rowcount > 0
 
     def retracted_count(self):
         return self.con.execute(
             "SELECT COUNT(*) FROM fact WHERE status='retracted'").fetchone()[0]
+
+    def fact_state_signature(self):
+        """各状态的行数快照——识海缓存的键（独立个体机制一的连带修正）。
+
+        只数 fact 总数不够：挑战的三种收尾（challenged→active 确认 /
+        challenged→rejected 否认 / active→superseded）全都是**状态迁移而不是
+        行数变化**，总数一模一样，缓存会拿旧图糊住新库。当年「撤回不改变
+        fact 总数、必须单独看撤回数」是同一个坑的半个补丁；这里一次补齐，
+        任何一行换状态都会让签名变。"""
+        rows = self.con.execute(
+            "SELECT status, COUNT(*) AS n FROM fact GROUP BY status").fetchall()
+        return tuple(sorted((r["status"], int(r["n"])) for r in rows))
 
     def close(self):
         if getattr(self, "_closed", False):

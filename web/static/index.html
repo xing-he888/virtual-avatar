@@ -160,6 +160,104 @@
     <p class="hint">性格不是出厂定死的：被骂、被夸、被纠正都会慢慢改变他
       （终身漂移钳制 ±0.3——经历留疤，但不翻盘）。这里就是「此刻的他」。</p>
     <div class="mem-list" id="growBody">加载中…</div>
+    <!-- 调教入口放在成长面板底部而不是顶栏：顶栏是「动作菜单」（换主题、
+         清屏、看识海），调教的结果是「他的人变了」——语义上属于成长面板。
+         也避免第 7 个 gear 把顶栏挤满。 -->
+    <div class="modal-actions grow-tune-entry">
+      <button id="btnTune" class="ghost">✎ 教他一个新习惯…</button>
+      <button id="btnCard" class="ghost">🎭 换一张人设卡…</button>
+      <span class="hint">微调用「教新习惯」；一整段角色设定（角色扮演模板）用「人设卡」。</span>
+    </div>
+  </div>
+</div>
+
+<!-- 调教台：三段式（写 → 看草案 → 落地）。草案不落库，10 分钟过期。
+     每一步一个 .tune-step，切换靠 [hidden]——本项目的硬约定：
+     写了 display 的盒子必须自带 [hidden] 规则（见 style.css .cam-toast 注释） -->
+<div class="mask" id="tuneMask" hidden>
+  <div class="modal mem-modal tune-modal">
+    <h2>教他一个新习惯 <button class="close" id="btnTuneClose">✕</button></h2>
+
+    <!-- 第一段：写 -->
+    <section class="tune-step" id="tuneStep1">
+      <p class="hint">用大白话写你想让他改的地方，比如「以后说话短一点，别老追问我的私事，
+        不懂就直接说不懂」。是非对错那类（做人要诚实）他会记进三观信条，说清界限。</p>
+      <textarea id="tuneText" class="tune-input" maxlength="400" rows="5"
+                placeholder="以后说话短一点，别用感叹号……"></textarea>
+      <div class="tune-meta">
+        <span class="hint" id="tuneCount">0 / 400</span>
+        <span class="hint" id="tuneMode"></span>
+      </div>
+      <div class="modal-actions">
+        <button id="btnTuneTry" class="primary">看看他会怎么理解</button>
+      </div>
+      <div id="tuneResult" class="tune-note"></div>
+    </section>
+
+    <!-- 第二段：看草案（从确定到不确定：说话习惯 → 性格 → 分寸 → 三观 → 没听懂的） -->
+    <section class="tune-step" id="tuneStep2" hidden>
+      <p class="hint">这是他的理解。确认无误再让他改——性格那条会立刻生效，
+        说话习惯下一句起就用。</p>
+      <div class="tune-draft" id="tuneDraftBody"></div>
+      <div class="modal-actions">
+        <button id="btnTuneBack" class="ghost">← 改一下措辞</button>
+        <button id="btnTuneCommit" class="primary">就这样，教他</button>
+      </div>
+      <div id="tuneCommitResult" class="tune-note"></div>
+    </section>
+
+    <!-- 第三段：结果 -->
+    <section class="tune-step" id="tuneStep3" hidden>
+      <div class="tune-draft" id="tuneDoneBody"></div>
+      <div class="modal-actions">
+        <button id="btnTuneDone" class="primary">好</button>
+      </div>
+    </section>
+
+    <!-- 已在生效的调教（随时可撤） -->
+    <div class="tune-active">
+      <h3 class="set-sub">当前生效的调教</h3>
+      <div class="mem-list" id="tuneActive">…</div>
+    </div>
+  </div>
+</div>
+
+<!-- 人设卡（第六本账）：整段角色扮演底稿。与「教新习惯」分开——微调
+     走调教台，一整张人格设定（姓名/性格/长相/故事梗概）走这里，覆盖式
+     替换、立即生效、随时撕掉恢复出厂 -->
+<div class="mask" id="cardMask" hidden>
+  <div class="modal mem-modal card-modal">
+    <h2>人设卡 <button class="close" id="btnCardClose">✕</button></h2>
+
+    <section class="tune-step" id="cardStep1">
+      <p class="hint">把一整段角色设定（比如网上的角色扮演模板）粘进来。他会
+        <b>整段照着演</b>——名字、性格、说话方式、你们的故事。跟下面「教新习惯」
+        不一样：这张卡是<b>底稿</b>，一次一张，贴新的就替换旧的。</p>
+      <textarea id="cardText" class="card-input" maxlength="2000" rows="10"
+                placeholder="请按照下面的设定跟我玩角色扮演。&#10;【你的信息】姓名：… 性格：…&#10;【我的信息】姓名：…&#10;【故事梗概】…"></textarea>
+      <div class="tune-meta">
+        <span class="hint" id="cardCount">0 / 2000</span>
+        <span class="hint" id="cardMode"></span>
+      </div>
+      <div class="modal-actions">
+        <button id="btnCardTry" class="primary">就这样，按这张卡来</button>
+        <button id="btnCardClear" class="ghost">撕掉这张卡</button>
+      </div>
+      <div id="cardResult" class="tune-note"></div>
+    </section>
+
+    <section class="tune-step" id="cardStep2" hidden>
+      <p class="hint">这张卡他已经收下了。他读懂的部分：</p>
+      <div class="tune-draft" id="cardDraftBody"></div>
+      <div class="modal-actions">
+        <button id="btnCardDone" class="primary">好</button>
+      </div>
+    </section>
+
+    <div class="tune-active">
+      <h3 class="set-sub">当前的人设卡</h3>
+      <div class="card-now" id="cardNow">…</div>
+    </div>
   </div>
 </div>
 

@@ -89,7 +89,7 @@ class Writer:
 
     # ------------------------------------------------ 带等价裁决的写值
     def _write_value(self, entity, predicate, value, t, obs_id, rel, conf,
-                     force_new, revive_ok):
+                     force_new, revive_ok, challenge_ok=False):
         """写值主口：先等价裁决，裁决不下再走 write_fact 的字面四分支。
 
         变更信号词一票否决合并（force_new=True 时跳过裁决）——说话人在
@@ -113,7 +113,8 @@ class Writer:
             return fid, "confirm_equiv", canonical
         fid, action = self.store.write_fact(
             entity, predicate, value, t, obs_id, rel=rel, conf=conf,
-            force_new=force_new, revive_ok=revive_ok)
+            force_new=force_new, revive_ok=revive_ok,
+            challenge_ok=challenge_ok)
         return fid, action, value
 
     # ------------------------------------------------ 主入口
@@ -167,12 +168,22 @@ class Writer:
             return out
         subject, pred, val = parsed["subject"], parsed["predicate"], parsed["value"]
         key = "%s|%s" % (subject, pred)
+        # 独立个体机制二（2026-11-15 用户裁决「不需要无条件相信我」）：
+        # 你转述的**第三方/世界**事实对你而言是二手的——事实降级 L2「听你说」
+        # （措辞层自动带出处），不再以 L1 亲口的口吻当真理断言；你自己为
+        # 主体的亲历（subject=你自己）保持 L1。时间旅行与来源标注照旧。
+        fact_rel = rel
+        owner = self.store.get_owner()
+        if (speaker in ("用户", "我") and rel == 1
+                and subject not in (owner, "我", speaker, "小星")):
+            fact_rel = 2
         # 复活权：只有本人亲口宣布变更才允许把已失效的值改回来
         #（「我换号了」；传话人/旁人说「换号了」可能是传旧话）
         revive_ok = (speaker == subject)
         fid, action, canonical = self._write_value(
-            subject, pred, val, t, obs_id, rel=rel,
+            subject, pred, val, t, obs_id, rel=fact_rel,
             conf=0.9 if rel == 1 else 0.75, force_new=parsed["change"],
+            challenge_ok=(speaker in ("用户", "我")),
             revive_ok=revive_ok)
         out["facts"].append(dict(fact_id=fid, action=action, key=key,
                                  value=canonical, src=src_name))

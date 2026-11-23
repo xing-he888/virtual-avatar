@@ -39,7 +39,7 @@ class Offline:
             if ev["key"] and ev["key"].startswith("小星|"):
                 row = store.con.execute(
                     "SELECT f.value FROM fact f JOIN mention m ON m.obs_id=f.src_obs "
-                    "WHERE m.event_id=? AND f.status != 'retracted' LIMIT 1",
+                    "WHERE m.event_id=? AND f.status NOT IN ('retracted','rejected') LIMIT 1",
                     (ev["event_id"],)).fetchone()
                 if row is None:
                     continue
@@ -64,7 +64,7 @@ class Offline:
         落的）降序取，中性行（EMO_SAL_BASE）退回按时间。"""
         return [int(r[0]) for r in self.dh.store.con.execute(
             "SELECT f.fact_id FROM fact f JOIN obs o ON o.obs_id=f.src_obs "
-            "WHERE f.status != 'retracted' "
+            "WHERE f.status NOT IN ('retracted','rejected') "
             "ORDER BY COALESCE(o.salience, ?) DESC, f.written_t DESC LIMIT ?",
             (config.EMO_SAL_BASE, k))]
 

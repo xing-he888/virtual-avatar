@@ -78,9 +78,14 @@ def collect_context(dh, question=None, k=None, parsed=None, t_now=None):
         ctx["facts"].append((ent, pred, val, status, int(rel or 0)))
 
     for ent in ents:
+        # challenged 不进记忆块：那是**还没被采信**的说法，端进事实节会让
+        # 模型当现状复述（分歧由 build_system_prompt 的【记忆分歧】段单独
+        # 注入，只出现一次、带确认要求）。superseded 必须留——措辞降级
+        # （「曾是…」）全靠 A 路把它带出来。
         rows = dh.store.con.execute(
             "SELECT predicate,value,status,rel FROM fact "
-            "WHERE entity=? AND status != 'retracted' "
+            "WHERE entity=? AND status NOT IN "
+            "('retracted','rejected','challenged') "
             "ORDER BY written_t DESC LIMIT ?", (ent, k)).fetchall()
         for r in rows:
             _add_fact(ent, r["predicate"], r["value"], r["status"], r["rel"])
@@ -167,7 +172,11 @@ def collect_context(dh, question=None, k=None, parsed=None, t_now=None):
         if kind != "fact":
             continue
         r = dh.store.fact_row(int(rid))
-        if r is None or r["status"] == "retracted":
+        # 语义召回（B 路）与 A 路同口径：retracted 是本人改口，要留（措辞
+        # 降级成【已改口】）；rejected 是没被采信的谎话、challenged 是还没
+        # 裁决的分歧，都不能进记忆块——分歧由 build_system_prompt 单独注入，
+        # 端成事实会让模型当现状复述（2026-11-16 探针 p4 实测泄漏）。
+        if r is None or r["status"] in ("retracted", "rejected", "challenged"):
             continue
         if qvec is not None:
             from .memory.embed import cosine

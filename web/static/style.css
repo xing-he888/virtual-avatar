@@ -382,3 +382,109 @@ body {
 }
 #seaOverlay[hidden] { display: none; }
 #seaFrame { flex: 1; width: 100%; border: 0; background: #010104; }
+
+/* ---------- 调教台（第五本账 directive）：三段式，草案不落库 ---------- */
+.tune-modal { width: min(620px, 94vw); }
+/* 每步都用 [hidden] 切换。硬约定：写了 display 的盒子必须自带 [hidden]
+   规则，否则 display 会盖过 hidden（本文件 .mask / .cam-toast 同款教训） */
+.tune-step { display: flex; flex-direction: column; gap: 10px; }
+.tune-step[hidden] { display: none; }
+
+/* textarea 单独写：.modal input 的样式不作用于 textarea */
+.tune-input {
+  width: 100%; box-sizing: border-box; min-height: 96px;
+  padding: 10px 12px; font: inherit; font-size: 13px; line-height: 1.6;
+  color: var(--text); background: var(--panel2);
+  border: 1px solid var(--line); border-radius: 10px;
+  resize: vertical; outline: none;
+}
+.tune-input:focus {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.tune-input::placeholder { color: var(--dim); }
+
+.tune-meta { display: flex; justify-content: space-between; align-items: center; }
+
+/* 草案正文：与成长面板同款分区节奏（从确定到不确定） */
+.tune-draft { display: flex; flex-direction: column; gap: 10px; }
+.tune-sec { border-top: 1px solid var(--line); padding-top: 9px; }
+.tune-sec:first-child { border-top: 0; padding-top: 0; }
+.tune-sec h3 { font-size: 13px; font-weight: 600; color: var(--dim); margin: 0 0 6px; }
+.tune-sec h3 .tune-tag {
+  font-weight: 400; font-size: 11px; margin-left: 6px;
+  padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--dim);
+}
+.tune-row {
+  display: flex; align-items: baseline; gap: 9px;
+  font-size: 13px; padding: 4px 0;
+}
+.tune-row .tune-k { color: var(--text); }
+.tune-row .tune-v { color: var(--accent); font-variant-numeric: tabular-nums; }
+.tune-row .tune-q {
+  color: var(--dim); font-size: 11.5px; margin-left: auto;
+  max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tune-row.tune-dim { color: var(--dim); }
+.tune-row.tune-dup .tune-k { color: var(--dim); }
+.tune-empty { font-size: 12.5px; color: var(--dim); padding: 2px 0; }
+
+/* 结果提示条（沿用 .test-result 的语义色，但允许换行） */
+.tune-note { font-size: 12.5px; line-height: 1.6; color: var(--dim); }
+.tune-note .ok { color: #2E8B57; }
+.tune-note .warn { color: #B4690E; }
+
+/* 生效中列表 */
+.tune-active { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.tune-active .mem-list { max-height: 26vh; }
+.tune-item {
+  display: flex; align-items: center; gap: 9px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 11px;
+  background: var(--panel2); font-size: 12.5px;
+}
+.tune-item.tune-off { opacity: 0.5; }
+.tune-item .tune-it-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tune-item .tune-it-state { font-size: 11px; color: var(--dim); white-space: nowrap; }
+
+.grow-tune-entry { margin-top: 12px; justify-content: flex-start; gap: 10px; }
+.grow-tune-entry .hint { flex: 1; }
+
+/* ---------- 人设卡（第六本账）：整段角色扮演底稿 ---------- */
+.card-modal { width: min(620px, 94vw); }
+/* 复用 .tune-step 的三段切换纪律：写了 display 的盒子自带 [hidden] 规则
+   （.tune-step[hidden] 已有，卡段用同一 class，无需重复） */
+.card-input {
+  width: 100%; box-sizing: border-box; min-height: 160px;
+  font: inherit; font-size: 13px; line-height: 1.6;
+  background: var(--panel2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 12px; resize: vertical;
+}
+.card-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.card-input::placeholder { color: var(--dim); }
+.card-now {
+  font-size: 13px; line-height: 1.6; white-space: pre-wrap;
+  background: var(--panel2); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px;
+  max-height: 30vh; overflow-y: auto; word-break: break-all;
+}
+.card-now .card-sec { display: block; margin-bottom: 6px; }
+.card-now .card-sec b { color: var(--accent); font-weight: 600; }
+
+/* 卡带来的特质份额标签（成长面板特质条旁） */
+.grow-tcard {
+  font-size: 11px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-radius: 8px;
+  padding: 1px 7px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* 清空按钮武装态：第一击后的 3 秒确认窗（confirm() 在部分环境被静默拒） */
+.danger-armed { color: #e05252 !important; }

@@ -36,6 +36,11 @@ from dh.brain import policy as mind_policy   # noqa: E402  主图的路由策略
 
 import numpy as np  # noqa: E402
 
+# 工具箱：@tool 装饰器声明（tools.py）+ langgraph 循环（tool_agent.py）
+from . import tool_agent                      # noqa: E402
+from .tool_agent import ToolAgent             # noqa: E402
+from .tools import ToolContext, TOOL_NOTE     # noqa: E402
+
 try:
     from llm_client import LLMClient, DEFAULT_BASE_URL, DEFAULT_MODEL  # noqa: E402
 except ImportError:     # 以包方式导入（import web.chat_service）时走命名空间包路径
@@ -116,6 +121,11 @@ class ChatServer:
         self.llm = LLMClient(settings_path)
         self.settings_path = settings_path
         self.history = []          # 本页会话的消息（内存里，刷新不丢，重启丢）
+        # 内存纪律：history 只写不读（前端显示走 history_data() 从经历层
+        # 重建，LLM 上下文走 state["messages"]），保留它只是为了测试与调试
+        # 方便——所以 (a) 不存语音的 base64 data（每条 ~1.2MB，存 id 即可，
+        # 回放凭 id 走回听缓存复活）；(b) 尾部截断封顶，长会话不吃内存。
+        self.HISTORY_CAP = 400     # 条数上限（200 轮对话）
         # 语音回听缓存：聊天语音的音频只过内存不落盘（设计纪律）。优先存
         # Redis（本机常驻服务，TTL 1 小时到期自动清，后端重启也不丢）——
         # Redis 不可用自动退回进程内存（重启即清）。惰性连接：用的时候才试。
@@ -131,6 +141,14 @@ class ChatServer:
         self._extract_busy = threading.Semaphore(1)
         self.last_late_extract = None
         self.last_cited = []                  # 上一轮回复引用的事实行（动态修正锚）
+        # 调教台（第五本账）：草案住内存——账本记事实，草案不是事实。
+        # 落库的代价是 append-only 删不掉的永久垃圾行 + 读侧多一个过滤分支。
+        from dh.growth.tune import DraftCache
+        self._drafts = DraftCache()
+        self.TUNE_TEXT_MAX = config.TUNE_TEXT_MAX
+        self.TUNE_MAX_STYLES = config.TUNE_MAX_STYLES
+        self.TUNE_MAX_TRAITS = config.TUNE_MAX_TRAITS
+        self.TUNE_MAX_ACTIVE = config.TUNE_MAX_ACTIVE
         # 异步打断：epoch = 用户输入的轮次；LLM 在锁外飞时来了新话 -> 旧话标记「迟到」
         self._chat_epoch = 0
         self._inflight_epoch = None
@@ -171,6 +189,20 @@ class ChatServer:
             self.dh.store.close()      # close 内含 commit + TRUNCATE checkpoint
         except Exception:              # noqa: BLE001
             pass
+
+    def _voice_stub(self, voice):
+        """语音条的 history 存根：丢掉 base64 data（大头），保留 id/秒数/
+        语气——data 只该活在回听缓存（Redis TTL 1h / _voice_mem cap 24）。"""
+        if not isinstance(voice, dict):
+            return voice
+        return {k: voice[k] for k in ("id", "seconds", "tone")
+                if k in voice}
+
+    def _trim_history(self):
+        """尾部截断：history 超过 HISTORY_CAP 就丢最老的（纯防御，
+        正常没人读它；截断保证长会话/长开服务的内存不随轮数线性涨）。"""
+        if len(self.history) > self.HISTORY_CAP:
+            del self.history[:len(self.history) - self.HISTORY_CAP]
 
     def _sync_index(self):
         """后台对齐向量索引。失败静默——检索会退回 numpy 暴力扫。"""
@@ -465,254 +497,146 @@ class ChatServer:
             print("      [音色应用失败，保持默认：%s]" % str(exc)[:120])
 
     # ------------------------------------------------ 对话主流程
+    # ------------------------------------------------ 独立个体（质疑与确认）
+    # 裁决词表：确认与否认都必须**整句匹配**（fullmatch）。教训两次：
+    #   1) search("是的?") 命中谎言句里的「电话**是**」，挑战被同句秒确认；
+    #   2) search("不改|不要改|别改") 命中转述句「他这人就是不改脾气，我劝了
+    #      好几次了」——一条毫不相关的闲聊把挂起的分歧否掉了（2026-11-16
+    #      探针 p5 实测）。裁决是**对补语**，不是话题，句里出现这几个字
+    #      什么都不能证明。
+    _CONFIRM_RE = re.compile(
+        r"[，,。！!～～\s]*(确定|确认|没错|是的|对[的。！!]?|嗯+|真的|就这样|"
+        r"就改|改吧|改成这个|以你说的为准)[的。！!～～\s]*")
+    _DENY_RE = re.compile(
+        r"[，,。！!～～\s]*(不改|不要改|别改|不用改|算了|不用了?|就按你的|"
+        r"按你记得的来?|按你的来)[的。！!～～\s]*")
+    # 分歧存续期：超过这么久没裁决就自动作废（新说法转 rejected）
+    CHALLENGE_TTL = 600.0
+
+    def _challenge_confirm(self, text):
+        """挂起的记忆分歧裁决（写入层挑战的收尾，独立个体机制一）：
+        用户说「确定」→ 新值转正；说「不改/算了」→ 旧值保持、新行封存；
+        10 分钟没确认 → 过期作废。都不是 → None（本轮照常聊）。
+        每次调用都顺手清一遍过期的挂起（不论本轮说了什么）。"""
+        now = time.time()
+        pends = self.dh.store.challenge_pendings()
+        if not pends:
+            return None
+        # 过期清理：不清理的话 10 分钟后它还挂着，用户随口一句回答别人的
+        # 「是的」就能把一条早该作废的谎话确认成真值（2026-11-16 探针 p5
+        # 实测：60-600 秒空窗期说「确定」，active 变成谎话）。
+        alive = []
+        for p in pends:
+            if now - float(p.get("t") or 0) > self.CHALLENGE_TTL:
+                self.dh.store.challenge_resolve(False, new_id=p.get("new"))
+            else:
+                alive.append(p)
+        if not alive:
+            return None
+        target = alive[-1]                   # 最近挂起的那条
+        body = (text or "").strip()
+        # 确认：整句短确认。用 search 匹配「是的?」会命中谎言句里的「电话是」，
+        # 挑战被同句秒确认、骗局当场生效（2026-11-15 实测抓到）。
+        if self._CONFIRM_RE.fullmatch(body):
+            out = self.dh.store.challenge_resolve(True, new_id=target.get("new"))
+            if out:
+                return dict(role="xiaoxing",
+                            text="好，改了：%s的%s是%s。" % (out["entity"],
+                                 out["predicate"], out["new"]),
+                            mood=mood_snapshot(self.dh), flags=[], sources=[],
+                            used_memory=True, stale=False, cited=[], late=False,
+                            user_oid=None, reply_oid=None,
+                            corrected=dict(changed=True), t=time.time())
+            return None
+        # 否认：同样整句匹配——「不改脾气」这种转述句里的字面命中把它误判过
+        if self._DENY_RE.fullmatch(body):
+            out = self.dh.store.challenge_resolve(False, new_id=target.get("new"))
+            left = len(alive) - 1
+            tail = "还有 %d 条待确认，回头一起说。" % left if left else ""
+            return dict(role="xiaoxing",
+                        text=("好，那这条我不动——先按我记得的来。" if out is None
+                              else "好，那%s的%s还是%s，你说的「%s」我不算了。"
+                              % (out["entity"], out["predicate"],
+                                 out["old"], out["new"])) + tail,
+                        mood=mood_snapshot(self.dh), flags=[], sources=[],
+                        used_memory=True, stale=False, cited=[], late=False,
+                        user_oid=None, reply_oid=None, t=time.time())
+        return None                          # 没确认也没否认：本轮照常聊
+
+    def _divergence_note(self):
+        """慢路径系统提示词的【记忆分歧】段（独立个体机制一收尾）：写入层
+        挂起挑战时，模型必须知道「这话存疑」——这条回复里向用户确认，而不是
+        照单全收。
+
+        窗口 = 分歧的整段存续期（CHALLENGE_TTL），不再是 60 秒。早先只给
+        60 秒，60-600 秒之间模型完全不知道有分歧而挑战还活着：这期间用户
+        随口一句「是的」（哪怕是回答另一个问题）就把谎话确认成真值了
+        （2026-11-16 探针 p5 实测）。现在的纪律是：分歧没裁决 → 提示词里
+        一直有它；裁决或过期 → 立刻消失。
+
+        返回 "" 表示没有分歧（绝不返回 None，调用方直接 += ）。"""
+        now = time.time()
+        notes = []
+        for ch in self.dh.store.challenge_pendings():
+            if now - float(ch.get("t") or 0) >= self.CHALLENGE_TTL:
+                continue                     # 过期的由 _challenge_confirm 收
+            orow = self.dh.store.con.execute(
+                "SELECT entity,predicate,value FROM fact WHERE fact_id=?",
+                (ch["old"],)).fetchone()
+            if orow is None:
+                continue
+            notes.append("你记得%s的%s是%s" % (orow["entity"], orow["predicate"],
+                                            orow["value"]))
+        if not notes:
+            return ""
+        return ("\n【记忆分歧】用户刚才的说法与你的记忆冲突（%s）。"
+                "不要照单全收——这条回复里向他确认；他说了「确定」你才改，"
+                "他自己也会看到这个确认流程。" % "；".join(notes))
+
     # ------------------------------------------------ 微信式语音条
-    # 语音是模型手里的「工具」：在 langgraph 工具循环里由模型自己决定
-    # 什么时候调用 send_voice（想听你说话/发条语音/或它自己判断应景），
-    # 不是关键词匹配——用户不用说暗号。VOICE_REQ_RE 只在工具不可用时
-    # （网关不支持 function calling）作为降级触发器。
+    # ------------------------------------------------ 微信式语音条
+    # 工具声明与 langgraph 循环在 web/tools.py + web/tool_agent.py
+    # （2026-11-23 用户裁决拆分：工具表 @tool 装饰器单源，本类只留闸门
+    # 与宿主接线）。VOICE_REQ_RE 只在工具不可用（网关不支持 function
+    # calling）时作降级触发器。
     VOICE_REQ_RE = re.compile(
         r"(发[一条]?语音|语音条|语音说说|说给我听|说给wo听|读出来|念出来|用说的|说成语音|想听你说话|想听你说)")
+    # 反向触发：用户明确要看文字。模型拿到 send_voice 工具后会自己判断
+    # 「应景」，但判断不了「用户上一句刚说了想看文字」这种上下文（实测
+    # 2026-11-21：「我想看你文字的自我介绍」它照样发语音条）——文字请求
+    # 必须在闸门层压过模型的工具意愿。
+    TEXT_REQ_RE = re.compile(
+        r"(看文字|文字版|打字|发文字|用(文字|打的|字)|别(发)?语音|不要语音|"
+        r"文字介绍|文字自我介绍|写字|文字回复)")
 
-    # 注册给模型的工具表（OpenAI function calling 格式）
-    VOICE_TOOLS = [{
-        "type": "function",
-        "function": {
-            "name": "send_voice",
-            "description": "把一段话以微信语音条的形式发给用户（音频不落盘，点开即听）。"
-                           "当用户想听你说话、明确要语音、或你判断此刻发语音更应景时调用；"
-                           "content 写你要说的口语内容（一两句话）。"
-                           "发出去就是纯语音条（屏幕上不显示文字，像微信语音）——"
-                           "把要说的话全部放进 content；这句话里有必须让用户**看**"
-                           "的文字信息（数字、地址、要抄写的内容）时才填 text_visible=true，"
-                           "会额外显示一行你的文字。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "content": {"type": "string",
-                                "description": "要说的口语内容"},
-                    "text_visible": {
-                        "type": "boolean",
-                        "description": "语音条旁是否同时显示一行文字。默认 false=纯语音条；"
-                                       "仅当内容里有必须看的文字信息时填 true"},
-                    "tone": {
-                        "type": "string",
-                        "enum": ["neutral", "happy", "sad", "angry",
-                                 "soft", "loud", "slow", "fast", "robot"],
-                        "description": "用哪种语气说这条语音。不填就按你此刻的心情自动定；"
-                                       "想表达反讽、冷淡、强撑平静这类「言不由衷」时，"
-                                       "显式指定跟心情不一样的语气。",
-                    },
-                },
-                "required": ["content"],
-            },
-        },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "set_own_avatar",
-            "description": "换掉你自己的头像（聊天窗里代表你的那个发光圆球）。"
-                           "想换个形象/换个颜色时调用——这是你自己的界面，你说了算。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "emoji": {"type": "string", "description": "一个 emoji 或字符，如 ✨🐱🌙"},
-                    "hue": {"type": "number", "description": "头像光球色相 0-360（如 45=金色 300=紫）"},
-                },
-            },
-        },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "set_chat_background",
-            "description": "换聊天窗口的背景主题。可选项：" +
-                           "、".join("%s(%s)" % (k, v["name"]) for k, v in UI_BACKGROUNDS.items()) +
-                           "。心情变化/想营造氛围时调用。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "preset": {"type": "string",
-                               "enum": list(UI_BACKGROUNDS.keys()),
-                               "description": "背景主题名"},
-                    "intensity": {"type": "number",
-                                  "description": "背景玻璃面板透明度倾向 0-1（0=沉稳 1=通透）"},
-                },
-                "required": ["preset"],
-            },
-        },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "recall_related",
-            "description": "顺着当前话题做激活扩散，把相关的记忆捞出来（带来源）。"
-                           "聊天中话题碰到了记忆里的人/事、想自然地接一句「说起来…」、"
-                           "或需要背景关联时调用；返回的关联记忆自己编织进回答，"
-                           "措辞按来源分级。不是每句都要调——只在真的联想到时用。",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-            },
-        },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "take_a_look",
-            "description": "睁开眼睛看一眼用户此刻的样子和周围环境（摄像头拍一帧，"
-                           "你看图说话）。用户让你看他/桌面/周围的东西、想确认用户"
-                           "在不在或状态如何、或你自己想看看此刻的画面时调用。"
-                           "调用后要等两三秒才能看到，别着急；页面没开或用户没给"
-                           "摄像头授权时你会得到诚实的「看不到」。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string",
-                                 "description": "你想从这一帧里知道什么（如：桌面上有什么/用户今天什么状态）。"
-                                                "不填就客观描述画面"},
-                },
-            },
-        },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "set_presence",
-            "description": "调整你自己在界面上的存在感：情绪辉光强度、识海星星密度。"
-                           "想让界面更暗淡/更亮、星空更密/更疏时调用。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "mood_glow": {"type": "number", "description": "辉光强度 0-1"},
-                    "star_density": {"type": "number", "description": "识海星星密度 0-1"},
-                },
-            },
-        },
-    }]
-    VOICE_TOOL_NOTE = (
-        "【语音工具】你有 send_voice 工具可以发微信语音条（音频不落盘）："
-        "用户想听你说话、要求发语音、或你判断此刻发语音更应景（比如刚讲了个笑话、"
-        "说了句心里话）时，调用它并把要说的口语放进 content；"
-        "tone 可选，不填就按你此刻的心气自动定语气。"
-        "发出去就是纯语音条（屏幕上不显示文字，像微信语音）——把要说的话全部"
-        "放进 content，你的文字回复不用再复述一遍；只有这句话里有必须让用户"
-        "**看**的信息（数字、地址、要抄写的内容）时才填 text_visible=true。"
-        "没有合适时机就不要调用。\n"
-        "【界面工具】这个聊天窗口是你的身体：set_own_avatar 换你的头像、"
-        "set_chat_background 换背景主题、set_presence 调辉光和星空密度。"
-        "心情变了、想换个氛围、或者用户夸/嫌弃界面时，可以自己动手改——"
-        "改完记得自然提一句，别默默改。\n"
-        "【联想工具】recall_related 顺着当前话题把相关记忆捞上来（带来源）："
-        "聊到记忆里的人/事、想接一句「说起来…」的时候用，返回的内容自己"
-        "编织进回答，措辞按来源分级。不必每句都调——自然涌上来才自然。\n"
-        "【眼睛】take_a_look 让你真的看一眼用户和他周围（摄像头拍一帧）："
-        "用户让你看、或你想主动确认此刻的画面时调用，看完基于画面说话。"
-        "帧不落盘，你看过的内容会作为亲眼经历记进记忆——所以看完别描述你"
-        "没看到的东西。")
+    @property
+    def VOICE_TOOLS(self):
+        # 优先进程级单例（真跑过的 schema）；单例没建时直接从 tools.py
+        # 出声明（测试/降级态也能断言工具表）。
+        if tool_agent.TOOL_AGENT is not None:
+            return tool_agent.TOOL_AGENT.tools
+        from .tools import to_openai_tools
+        return to_openai_tools()
+
+    @property
+    def VOICE_TOOL_NOTE(self):
+        return TOOL_NOTE
 
     def _agent_app(self):
-        """langgraph 工具循环 agent（惰性编译一次；失败即永久降级为纯文本）。"""
-        if getattr(self, "_agent", None) is not None:
-            return self._agent
+        """惰性构造 ToolAgent（编译一次；网关不支持 tools 即永久降级）。"""
         if getattr(self, "_agent_failed", False):
             return None
-        try:
-            import operator
-            from typing import Annotated, TypedDict
-            from langgraph.graph import StateGraph, START, END
-
-            class VState(TypedDict):
-                messages: Annotated[list, operator.add]
-                voice: dict
-                pending: list
-                tool_calls: list
-                rounds: int
-
-            def agent(state):
-                resp = self.llm.chat_raw(state["messages"], tools=self.VOICE_TOOLS)
-                msg = resp.choices[0].message
-                tcs = getattr(msg, "tool_calls", None) or []
-                d = {"role": "assistant",
-                     "content": (msg.content or "").strip() or None}
-                if tcs:
-                    d["tool_calls"] = [
-                        {"id": tc.id, "type": "function",
-                         "function": {"name": tc.function.name,
-                                      "arguments": tc.function.arguments}}
-                        for tc in tcs]
-                return {"messages": [d], "tool_calls": list(tcs),
-                        "rounds": state.get("rounds", 0) + 1}
-
-            def tools(state):
-                """工具节点只登记「要发什么」，不在这一步合成——因为这一轮的
-                <appraisal> 还没解析，此刻的 PAD 还是上一轮的情绪。合成放到
-                agent 循环结束、apply_appraisal 之后（on_chat 里），语气才对得上。"""
-                pend = list(state.get("pending") or [])
-                outs = []
-                for tc in state.get("tool_calls") or []:
-                    try:
-                        args = json.loads(tc.function.arguments or "{}")
-                    except ValueError:
-                        args = {}
-                    if tc.function.name == "send_voice":
-                        content = (args.get("content") or "").strip()
-                        if not content:
-                            outs.append({"role": "tool", "tool_call_id": tc.id,
-                                         "content": "content 为空，没发出去"})
-                            continue
-                        pend.append(dict(content=content,
-                                         tone=(args.get("tone") or "").strip(),
-                                         text_visible=bool(args.get("text_visible"))))
-                        outs.append({"role": "tool", "tool_call_id": tc.id,
-                                     "content": "语音条已排入发送队列，这条消息之后发出"})
-                    elif tc.function.name == "recall_related":
-                        # 对话内自动联想：LLM 自己决定何时顺着话题联想——
-                        # 不是按钮触发的功能，是联想的自然形态
-                        user_text = next((m.get("content") or "" for m in
-                                          state["messages"] if m.get("role") == "user"),
-                                         "")
-                        res = self.related_for(user_text)
-                        outs.append({"role": "tool", "tool_call_id": tc.id,
-                                     "content": res or "这个话题暂时没有联想出相关记忆"})
-                    elif tc.function.name in ("set_own_avatar", "set_chat_background",
-                                              "set_presence"):
-                        # UI 工具：白名单校验 + 钳制在 set_ui 里，LLM 只能选预设
-                        try:
-                            res = self.set_ui(args)
-                            outs.append({"role": "tool", "tool_call_id": tc.id,
-                                         "content": "已生效：" + json.dumps(
-                                             res.get("vars", {}), ensure_ascii=False)[:120]})
-                        except Exception as exc:       # noqa: BLE001
-                            outs.append({"role": "tool", "tool_call_id": tc.id,
-                                         "content": "没改成：%s" % str(exc)[:80]})
-                    elif tc.function.name == "take_a_look":
-                        # 眼睛：模型发起的「看一眼」——内联等前端抓帧（秒级），
-                        # 与 recall_related 同一阻塞口径；失败/拒绝诚实回话
-                        outs.append({"role": "tool", "tool_call_id": tc.id,
-                                     "content": self._look_camera(args.get("question"))})
-                    else:
-                        outs.append({"role": "tool", "tool_call_id": tc.id,
-                                     "content": "未知工具"})
-                return {"messages": outs, "pending": pend, "tool_calls": None}
-
-            def route(state):
-                if state.get("tool_calls") and state.get("rounds", 0) < 3:
-                    return "tools"
-                return END
-
-            g = StateGraph(VState)
-            g.add_node("agent", agent)
-            g.add_node("tools", tools)
-            g.add_edge(START, "agent")
-            g.add_conditional_edges("agent", route)
-            g.add_edge("tools", "agent")
-            app = g.compile()
-            # 预检：网关必须真的支持 tools（1-token 探针），否则永久降级——
-            # 不然第一条「发条语音」会静默变成纯文本
-            self.llm.chat_raw([{"role": "user", "content": "ok"}],
-                              tools=self.VOICE_TOOLS, max_tokens=8)
-            self._agent = app
-            return self._agent
-        except Exception as exc:                   # noqa: BLE001
-            self._agent_failed = True
-            self._agent_error = str(exc)[:200]
-            return None
+        if tool_agent.TOOL_AGENT is None:
+            try:
+                ctx = ToolContext(related_for=self.related_for,
+                                  set_ui=self.set_ui,
+                                  look_camera=self._look_camera)
+                tool_agent.TOOL_AGENT = ToolAgent(self.llm, ctx, probe=True)
+            except Exception as exc:           # noqa: BLE001
+                self._agent_failed = True
+                self._agent_error = str(exc)[:200]
+                return None
+        return tool_agent.TOOL_AGENT
 
     def _run_voice_agent(self, messages):
         """跑 langgraph 工具循环。返回 (最终文本, 待合成的语音请求列表)。
@@ -726,21 +650,7 @@ class ChatServer:
         if app is None:
             return ((self.llm.chat(messages[0]["content"],
                                    messages[-1]["content"]) or "").strip()), []
-        state = {"messages": messages, "voice": None, "pending": [],
-                 "tool_calls": None, "rounds": 0}
-        try:
-            out = app.invoke(state, config={"recursion_limit": 12})
-        except Exception as exc:                   # noqa: BLE001
-            self._agent_failed = True
-            self._agent_error = str(exc)[:200]
-            return ((self.llm.chat(messages[0]["content"],
-                                   messages[-1]["content"]) or "").strip()), []
-        final = ""
-        for m in reversed(out.get("messages", [])):
-            if m.get("role") == "assistant" and m.get("content"):
-                final = m["content"]
-                break
-        return final, list(out.get("pending") or [])
+        return app.run(messages)
 
     def _send_pending_voice(self, pending):
         """把 send_voice 排队的语音按当前 PAD 合成（appraisal 已落定之后调用）。
@@ -924,8 +834,9 @@ class ChatServer:
                         offline=not self.llm.configured(), late=False,
                         user_oid=uoid, reply_oid=reply_oid, voice_oid=voice_oid,
                         text_visible=text_visible,
-                        voice=res["voice"], t=time.time())
+                        voice=self._voice_stub(res["voice"]), t=time.time())
         self.history.extend([dict(role="user", text=text, t=0), rec2])
+        self._trim_history()
         return rec2
 
     # ------------------------------------------------ 动态记忆修正（聊天流内）
@@ -989,14 +900,58 @@ class ChatServer:
             val = m.group(0)
         else:
             m = re.search(r"[「「『]([^」」』]+)[」」』]", body)
-            val = m.group(1) if m else (body if 1 <= len(body) <= 20 else None)
+            if m:
+                val = m.group(1)
+            else:
+                # 剥掉「主体的谓词是」这层壳再当值：不说这句，「小李的职务
+                # 是处长」会被整句当成值，确认后回「小李的职务是小李的职务
+                # 是处长」（2026-11-16 探针 p9 实测）。锚点已给了 entity/
+                # predicate，句子里重复一遍是口语常态，不是值的一部分。
+                val = re.sub(r"^[^，,。；;]{1,16}(?:的|是)[^，,。；;]{0,16}"
+                             r"(?:是|为|叫|变成|改成)\s*", "", body).strip()
+                if not (1 <= len(val) <= 20):
+                    val = body if 1 <= len(body) <= 20 else None
         if not val:
             return None
         if val == fact["value"]:
             return dict(reply="这我本来就这么记的：%s的%s是%s。"
                               % (fact["entity"], fact["predicate"], val),
                         fact_id=fid, changed=False)
-        self.correct(fid, value=val)
+        # 独立个体机制一（2026-11-15 用户裁决「不需要无条件相信我」）：
+        # 根深蒂固的信念被推翻 → 写入层已在 hear 时挂起挑战（challenged 行
+        # + meta），这里沿用质疑话术、不再重复落行；非根深蒂固照旧直接改。
+        pend = self.dh.store.challenge_pending(fact["entity"], fact["predicate"])
+        if pend and pend.get("old") == fid:
+            # hear 已在本轮挂起挑战（挂起行的主体/谓词就是锚定那条），
+            # 这里只出质疑话术，不重复落行。
+            return dict(reply="等一下——我记得%s的%s是%s，跟你说的「%s」对不上。"
+                              "确定要改吗？你说「确定」我就改。"
+                              % (fact["entity"], fact["predicate"],
+                                 fact["value"], val),
+                        fact_id=fid, changed=False, doubt=True)
+        # 质疑门在**写入层**，不在 correct()：correct() 是前端修正面板的
+        # 原语（用户明说要改，force_new=True 是对的），对话里的一句话改口
+        # 必须过同一个门（2026-11-16 审查发现 3/4：面板绕过 + 无主语修正
+        # 绕过）。锚点已经给出 entity/predicate，句子里没主语也能落行。
+        now_c = time.time()
+        with self.dh.store.lock:
+            cobs = self.dh.store.add_obs(
+                now_c, "text", "correct",
+                "【修正记忆】%s的%s是%s（原记：%s）" % (fact["entity"],
+                                                    fact["predicate"], val,
+                                                    fact["value"]),
+                source="用户", rel=1, seg_bnd=0.0)
+            nfid, action = self.dh.store.write_fact(
+                fact["entity"], fact["predicate"], val, now_c, cobs,
+                rel=1, conf=0.95, challenge_ok=True)
+            self.dh.store.commit()
+        pend = self.dh.store.challenge_pending(fact["entity"], fact["predicate"])
+        if action == "challenged" or (pend and pend.get("old") == fid):
+            return dict(reply="等一下——我记得%s的%s是%s，跟你说的「%s」对不上。"
+                              "确定要改吗？你说「确定」我就改。"
+                              % (fact["entity"], fact["predicate"],
+                                 fact["value"], val),
+                        fact_id=fid, changed=False, doubt=True)
         return dict(reply="改好了：%s的%s是%s。原来是%s，已经记成新的了。"
                           % (fact["entity"], fact["predicate"], val,
                              fact["value"]),
@@ -1133,9 +1088,22 @@ class ChatServer:
             rec2 = self._creed_retract_reply(text, t, hear_out=hear_out)
             if rec2 is not None:
                 self.history.extend([dict(role="user", text=text, t=0), rec2])
+                self._trim_history()
                 return rec2
             # 1.4 自报家门：登记属主——「老王是我的朋友」这类连线全靠它
             intro_ack = register_owner_if_intro(dh, text)
+            # 1.45 独立个体机制一收尾：被质疑的改口，用户确认了才执行
+            rec2 = self._challenge_confirm(text)
+            if rec2 is not None:
+                with dh.store.lock:
+                    self._ensure_heard(dh.hear(rec2["text"], speaker="小星",
+                                               t=time.time() + 0.01),
+                                       rec2["text"], "小星", time.time() + 0.01)
+                    dh.store.commit()       # 确认改口即落盘
+                rec2["mood"] = mood_snapshot(dh)
+                self.history.extend([dict(role="user", text=text, t=0), rec2])
+                self._trim_history()
+                return rec2
             # 1.5 动态记忆修正（用锁内的 hear_out 与 last_cited）
             corr = self._dynamic_correction(text, hear_out)
             # 1.6 本人改口协议（值路有锚时 _dynamic_correction 优先）
@@ -1166,6 +1134,7 @@ class ChatServer:
                         user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
                         reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
+            self._trim_history()
             return rec2
         if corr is None and intro_ack is not None:
             reply = intro_ack
@@ -1187,6 +1156,7 @@ class ChatServer:
                         user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
                         reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
+            self._trim_history()
             return rec2
         # 1.7 教养指令（「你要更活泼一点」）：直接应答 + 证据落层，
         # 性格在下次巩固按归因表渐变生效（不是开关，是教育）
@@ -1214,6 +1184,7 @@ class ChatServer:
                         user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
                         reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
+            self._trim_history()
             return rec2
         # 1.75 三观信条教学（「记住，做人要诚实」）：郑重收下 + 回执。
         # 事实层已收走的句子（written 非空）让位——同一句话不进两本账
@@ -1246,6 +1217,7 @@ class ChatServer:
                         user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
                         reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
+            self._trim_history()
             return rec2
         # 1.6 语音条请求的降级路径：langgraph 工具不可用（网关不支持
         # function calling）时，才退回关键词触发直接合成
@@ -1269,10 +1241,12 @@ class ChatServer:
                         offline=not self.llm.configured(), stale=False,
                         cited=[], corrected=dict(fact_id=corr["fact_id"],
                                                  changed=corr["changed"]),
+                        doubt=bool(corr.get("doubt")),
                         late=False,
                         user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
                         reply_oid=roid, t=time.time())
             self.history.extend([dict(role="user", text=text, t=0), rec2])
+            self._trim_history()
             return rec2
         # 2 快路径：事实问句点查记忆，微秒级（锁内）。
         # parsed 来自问句路由器（属主消解 + 自学问法线索），不再靠手工小抄
@@ -1338,6 +1312,7 @@ class ChatServer:
                 resume = self._resume_context(text)
                 with dh.store.lock:
                     prompt = build_system_prompt(dh, text)
+                prompt += self._divergence_note()
                 if resume:
                     prompt += resume
                 if vision_desc:
@@ -1346,13 +1321,28 @@ class ChatServer:
                 elif vision_err:
                     prompt += "\n【用户发来一张图片，但你此刻没能看到】" + vision_err
                 prompt += "\n" + self.VOICE_TOOL_NOTE
-                self._inflight_epoch, self._inflight_question = my_epoch, text
-                try:
+                # 用户明确要看文字时收走语音工具——模型在工具面前经常
+                # 忽略「用户刚说要文字」的上下文，闸门比提示词可靠
+                if self.TEXT_REQ_RE.search(text):
+                    prompt += ("\n【本轮禁用语音】用户明确表示想看文字，"
+                               "这一轮不要调用 send_voice，直接用文字回复。")
                     messages = [{"role": "system", "content": prompt},
                                 {"role": "user", "content": text}]
-                    raw, pending = self._run_voice_agent(messages)
-                finally:
-                    self._inflight_epoch = self._inflight_question = None
+                    try:
+                        raw = (self.llm.chat(messages[0]["content"],
+                                             messages[-1]["content"],
+                                             max_tokens=2000) or "").strip()
+                    except Exception:                  # noqa: BLE001
+                        raw = ""
+                    pending = []
+                else:
+                    self._inflight_epoch, self._inflight_question = my_epoch, text
+                    try:
+                        messages = [{"role": "system", "content": prompt},
+                                    {"role": "user", "content": text}]
+                        raw, pending = self._run_voice_agent(messages)
+                    finally:
+                        self._inflight_epoch = self._inflight_question = None
                 reply, apr = parse_appraisal(raw)
                 # 情绪先落定（LLM 按性格的评价 -> PAD drive），快照才带上它
                 apply_appraisal(dh, apr, text, already_sourced=val_sourced)
@@ -1364,8 +1354,19 @@ class ChatServer:
                 if pending:
                     threading.Thread(target=self._bg_voice, args=(pending,),
                                      daemon=True).start()
-                # 模型的选择：纯语音条（默认）还是语音+一行文字
-                voice_text_visible = any(p.get("text_visible") for p in pending)
+                # 模型的选择：纯语音条（默认）还是语音+一行文字。
+                # ⚠ 纯语音分支的前提是「文字里没有额外内容」——正文为空
+                # （模型调完工具不写字）时成立；但正文有话（自我介绍、
+                # 补充说明）时，voice_text_visible=False 会把这段话整个
+                # 藏掉：文字 told 不落（1599）、rec2.text 前端不上屏——
+                # 用户看到的就是「正在说给你听…」泡在等一条可能要 6-7s
+                # 的后台合成（2026-11-23 实测「发条语音：早上好」模型
+                # 排队语音 + 正文写了「语音条发出去啦」两样都想要）。
+                # 裁决：正文非空时文字必须可见——模型想两条都发，就让
+                # 两条都上屏（语音条由后台合成补上，不抢正文的位置）。
+                voice_text_visible = (
+                    any(p.get("text_visible") for p in pending)
+                    or bool((reply or "").strip()))
                 flags, srcs, used_memory, stale = [], [], True, False
                 self.last_cited = []
         else:
@@ -1431,8 +1432,9 @@ class ChatServer:
                     reply_oid=((hear_out_reply or {}).get("obs_ids") or [None])[0],
                     voice_oid=voice_oid,
                     text_visible=voice_text_visible,
-                    deferred=deferred, voice=voice_payload, t=time.time())
+                    deferred=deferred, voice=self._voice_stub(voice_payload), t=time.time())
         self.history.extend([dict(role="user", text=text, t=0), rec2])
+        self._trim_history()
         # LLM 补记：正则没抽出事实、但句子可能有信息 -> 后台抽取（不阻塞回复）
         # 判据与 web 之外一致：正则抽错时 written 也非空（`张姨说老王出院了`
         # 抽出 `张姨|病情|出院` 主语错人），所以看 trust 而不是 written 非空。
@@ -1740,6 +1742,8 @@ class ChatServer:
         with self.dh.store.lock:
             self.dh.store.set_meta("chat_window_cleared_at", repr(time.time()))
             self.dh.store.commit()
+        self.history = []          # 本页消息列表同步清（回放已按分界过滤，
+                                   # 但列表本身留着会随 insert 无界增长）
         self._purge_voice_cache()
         return dict(ok=True)
 
@@ -1794,23 +1798,28 @@ class ChatServer:
         """
         dh = self.dh
         with dh.store.lock:
-            n_fact = dh.store.fact_count()
+            # 缓存键：各状态行数（fact 总量 + 撤回/挂起/作废分布）+ mention
+            # （link 边原料）+ 带实体的 obs（co 边原料）。用状态签名而不是
+            # fact 总数——挑战的三种收尾全是状态迁移、行数不变，只看总数会
+            # 让星图停在旧图上（2026-11-16 实测：确认挑战后头栏 +1、星图不动）
+            sig = dh.store.fact_state_signature()
             n_mention = dh.store.con.execute(
                 "SELECT COUNT(*) FROM mention").fetchone()[0]
-            cache = getattr(self, "_graph_cache", None)
-            # 缓存键看四个数：fact / mention（link 边）/ 带实体的 obs（co 边
-            # 原料）/ 撤回数（修正不改变 fact 总数，必须单独看）
             n_ent = dh.store.con.execute(
                 "SELECT COUNT(*) FROM obs WHERE entity IS NOT NULL").fetchone()[0]
-            n_ret = dh.store.retracted_count()
-            if cache is not None and cache[0] == (n_fact, n_mention, n_ent, n_ret):
+            cache = getattr(self, "_graph_cache", None)
+            if cache is not None and cache[0] == (sig, n_mention, n_ent):
                 return cache[1]
             nodes, edges = [], []
             seen_edges = set()
-            # 撤回（记忆修正）的事实不进星图——「忘了」就从海里消失
+            # 撤回（记忆修正）的事实不进星图——「忘了」就从海里消失。
+            # challenged 同样不画：还没被采信的说法不是记忆，等用户裁决后
+            # 自然出星/沉底；否则头栏（三态排除）和星图（两态排除）又会
+            # 对不上——正是「记忆 6 条 vs 识海 8 颗星」那个老 bug 的形状。
             grp = dh.store.con.execute(
                 "SELECT entity, COUNT(*) AS n FROM fact "
-                "WHERE status != 'retracted' GROUP BY entity").fetchall()
+                "WHERE status NOT IN "
+                "('retracted','rejected','challenged') GROUP BY entity").fetchall()
             deg = {r["entity"]: r["n"] for r in grp}
             # 纯关系实体（只作为关系的 value 出现、自己名下暂无事实）——
             # 老王的父亲这种「关系提到的亲人」也是星图上的一等枢纽
@@ -1828,7 +1837,8 @@ class ChatServer:
                                       label=name, degree=0, valence=None))
             rows = dh.store.con.execute(
                 "SELECT fact_id, entity, predicate, value, src_obs, written_t "
-                "FROM fact WHERE status != 'retracted' ORDER BY fact_id").fetchall()
+                "FROM fact WHERE status NOT IN "
+                "('retracted','rejected','challenged') ORDER BY fact_id").fetchall()
             for r in rows:
                 obs = dh.store.obs_row(r["src_obs"])
                 val = None
@@ -1870,7 +1880,8 @@ class ChatServer:
                 "e:" + n["label"] for n in nodes if n["kind"] == "entity"}
             for r in dh.store.con.execute(
                     "SELECT entity, predicate, value FROM fact "
-                    "WHERE predicate LIKE '关系.%' AND status != 'retracted'").fetchall():
+                    "WHERE predicate LIKE '关系.%' AND status NOT IN "
+                    "('retracted','rejected','challenged')").fetchall():
                 hub_a, hub_b = "e:" + r["entity"], "e:" + r["value"]
                 if hub_a in known_ents and hub_b in known_ents and hub_a != hub_b:
                     key = tuple(sorted([hub_a, hub_b]))
@@ -1910,8 +1921,15 @@ class ChatServer:
                             edges.append(dict(a=key[0], b=key[1], kind="sim",
                                               w=round(config.EDGE_W["sim"] * float(v), 4)))
                             seen_edges.add(key)
-            out = dict(version=n_fact + n_ret, nodes=nodes, edges=edges)
-            self._graph_cache = ((n_fact, n_mention, n_ent, n_ret), out)
+            # version 给前端判断「图变了」：状态签名按**固定状态权重**压成
+            # 一个整数。不能用位置加权——challenged→superseded 这种迁移下
+            # 排序后的位置会互换，两个不同状态的图算出同一个数，前端就不
+            # 刷新了（2026-11-16 实测：挂起态与确认态都是 3）。
+            _w = {"active": 1, "superseded": 2, "retracted": 4,
+                  "challenged": 8, "rejected": 16}
+            ver = sum(_w.get(k, 32) * n for k, n in sig)
+            out = dict(version=ver, nodes=nodes, edges=edges)
+            self._graph_cache = ((sig, n_mention, n_ent), out)
             return out
 
     def push_activation(self, name, acc):
@@ -1930,10 +1948,13 @@ class ChatServer:
     def _state_locked(self):
         dh = self.dh
         # 口径对齐（2026-11-15 用户报告「记忆 6 条 vs 识海 8 颗星」）：识海
-        # 星星数的是 status != 'retracted' 的 fact（含被修正的旧说法——星图
-        # 上是暗星），头栏这里原来只数 active，两个数对不上。现在同口径。
+        # 星星数的是 status NOT IN ('retracted','rejected','challenged') 的
+        # fact（含被修正的旧说法——星图上是暗星），头栏这里原来只数 active，
+        # 两个数对不上。现在同口径。challenged 两边都不数：它还没被采信，
+        # 既不是星也不是账。
         n_active = dh.store.con.execute(
-            "SELECT COUNT(*) FROM fact WHERE status != 'retracted'").fetchone()[0]
+            "SELECT COUNT(*) FROM fact WHERE status NOT IN "
+            "('retracted','rejected','challenged')").fetchone()[0]
         # 最近一条对话 told 的 obs_id：前端拿它和「已画出的最后一条」对账，
         # 差了就回填——页面刷新杀掉在途请求后，回复生成完也能自动补上。
         # 分界时间过滤（审查风险 6）：清屏后刷新的页面 lastToldId 从 0 起，
@@ -2061,6 +2082,230 @@ class ChatServer:
             if ok:
                 self.dh.store.commit()
             return dict(ok=ok, retracted=bool(ok))
+
+    # ------------------------------------------------ 调教台（第五本账）
+    def _tuner(self):
+        """惰性取解析器：LLM 只在真的点「解析」时才需要。"""
+        from dh.growth.tune import Tuner
+        llm = None
+        if getattr(self, "llm", None) is not None and self.llm.configured():
+            # 解析是「把一段话翻译成结构化指令」，要温度低、输出短：
+            # temperature=0 + 小 max_tokens 让它老老实实吐 JSON，不许自由发挥
+            # temperature=0 锁自由发挥；max_tokens=2000——900 会被
+            # deepseek 思维链吃光导致 JSON 截断（finish=length，正文空）
+            llm = lambda system, user: self.llm.chat(          # noqa: E731
+                system, user, temperature=0.0, max_tokens=2000)
+        return Tuner(llm_chat=llm, store=self.dh.store)
+
+    def tune_parse(self, payload):
+        """第一段：解析成草案，**不落库**。
+
+        草案住进程内存（DraftCache）而不是库：账本记事实，草案不是事实——
+        落库后用户放弃 → append-only 删不掉 → 永久垃圾行；而且低置信/解析
+        失败的输入一旦落库，directive_live() 的过滤就多一个分支，读到它的
+        地方越多漏的概率越大。
+        """
+        text = (payload or {}).get("text") if isinstance(payload, dict) else None
+        if not isinstance(text, str):
+            return dict(error="bad-text")
+        draft = self._tuner().parse(text)
+        if draft.get("error"):
+            return draft
+        did, exp = self._drafts.put(draft)
+        n = (len(draft["traits"]) + len(draft["faces"])
+             + len(draft["styles"]) + len(draft["creeds"]))
+        return dict(draft_id=did, expires_at=exp,
+                    ttl_s=self._drafts.ttl,
+                    source=draft["source"], degraded=draft["degraded"],
+                    echo=draft["echo"], traits=draft["traits"],
+                    faces=draft["faces"], styles=draft["styles"],
+                    creeds=draft["creeds"], unparsed=draft["unparsed"],
+                    duplicates=draft["duplicates"], n_items=n,
+                    limits=dict(text_max=self.TUNE_TEXT_MAX,
+                                styles_max=self.TUNE_MAX_STYLES,
+                                traits_max=self.TUNE_MAX_TRAITS,
+                                creeds_max=1))
+
+    def tune_commit(self, draft_id):
+        """第二段：把草案真的落地。
+
+        一个临界区包四件事（record → tutor → creed.teach → commit）：拆开
+        会让空闲线程的 shape/prevalidate 插进来，丢更新或把半个调教写进去。
+        """
+        payload, err = self._drafts.take(draft_id or "")
+        if err:
+            return dict(error=err)
+        applied, skipped = [], []
+        now = time.time()
+        from dh.growth.persona import Persona
+        with self.dh.store.lock:
+            persona = Persona(self.dh)
+            book = persona.directives
+            # 容量闸：活着的条数 + 本次新增不能超过上限
+            n_live = len(book.live_rows())
+            if n_live >= self.TUNE_MAX_ACTIVE:
+                return dict(error="too-many-active", limit=self.TUNE_MAX_ACTIVE,
+                            n_active=n_live)
+            # ---- ① 账本（面偏置 + 风格 + 信条归属）
+            items = []
+            for t in payload.get("traits") or []:
+                items.append(dict(kind="trait", trait=t["trait"],
+                                  delta=t["delta"], why=t.get("why")))
+            for f in payload.get("faces") or []:
+                items.append(dict(kind="face", face=f["face"],
+                                  delta=f["delta"], why=f.get("why")))
+            for s in payload.get("styles") or []:
+                items.append(dict(kind="style", text=s["text"],
+                                  rule=s.get("rule"), why=s.get("why")))
+            rec = book.record(items, payload.get("echo") or "", t=now)
+            applied.extend(dict(kind=a["kind"], id=a["id"], text=a["text"],
+                                effective=("next-reply" if a["kind"] == "style"
+                                           else "immediate"))
+                           for a in rec)
+            # ---- ② 特质层（立即生效，撞顶如实回报）
+            moves = {}
+            for t in payload.get("traits") or []:
+                moves[t["trait"]] = moves.get(t["trait"], 0.0) + float(t["delta"])
+            if moves:
+                try:
+                    res = persona.tutor(moves, t=now, key=payload.get("echo") or "")
+                    if res.get("clamped"):
+                        for c in res["clamped"]:
+                            applied.append(dict(
+                                kind="clamp", trait=c["trait"],
+                                text="%s 想调 %+.2f，实际只动了 %+.2f（出厂 %.2f，"
+                                     "一生最多到 %.2f）" % (
+                                         c["trait"], c["want"], c["got"],
+                                         persona.traits.seed()[c["trait"]], c["hi"]),
+                                effective="clamped"))
+                except Exception as e:           # noqa: BLE001
+                    skipped.append(dict(kind="trait", text=str(e)[:80]))
+            # ---- ③ 信条层（走既有六道守卫，不重复解析）
+            for c in payload.get("creeds") or []:
+                try:
+                    hit = persona.creed.teach(c["text"], now)
+                    if hit:
+                        applied.append(dict(kind="creed", text=hit["text"],
+                                            effective="immediate",
+                                            strength=hit["strength"]))
+                    else:
+                        skipped.append(dict(kind="creed", text=c["text"],
+                                            why="guard"))
+                except Exception as e:           # noqa: BLE001
+                    skipped.append(dict(kind="creed", text=str(e)[:80]))
+            # ---- ④ 留痕（obs：这条调教什么时候发生的）
+            try:
+                self.dh.store.add_obs(
+                    now, "infer", "tune",
+                    "【调教】%s" % (payload.get("echo") or "")[:60],
+                    source="用户", rel=1, seg_bnd=0.0, valence=0.0,
+                    salience=config.EMO_SAL_BASE)
+            except Exception:                    # noqa: BLE001
+                pass
+            self.dh.store.commit()
+        return dict(ok=True, applied=applied, skipped=skipped,
+                    unparsed=payload.get("unparsed") or [],
+                    n_active=len(book.live_rows()),
+                    tune_bias=book.face_bias(),
+                    tune_trait_sum=book.trait_sum())
+
+    def tune_list(self):
+        """调教账本列表（含已收回/到期；每行带 live 实际生效值）。"""
+        from dh.growth.tune import DirectiveBook
+        book = DirectiveBook(self.dh.store)
+        rows = book.panel_list()
+        return dict(tunes=rows, n_active=len([r for r in rows if r["live"]]),
+                    limits=dict(active_max=self.TUNE_MAX_ACTIVE,
+                                text_max=self.TUNE_TEXT_MAX))
+
+    # ------------------------------------------------ 人设卡（第六本账）
+    def card_set(self, payload):
+        """贴人设卡：整段角色扮演底稿，覆盖式替换，立即生效（下一轮 LLM
+        的 system prompt 就带上）。不拆数值——底稿是「怎么演」，特质账本
+        是「底层性格」，拆了会让成长层历史变成谎言。"""
+        text = (payload or {}).get("text") or ""
+        from dh.growth.card import looks_like_card
+        res = self.dh.growth.card.set(text)
+        if res.get("error"):
+            return res
+        # 卡的落留也要留痕（第六本账有账）：贴卡是一次重大人格事件
+        with self.dh.store.lock:
+            self.dh.store.add_obs(time.time(), "infer", "tune",
+                                  "【人设卡】贴了一张 %d 字的角色设定%s"
+                                  % (res["n_chars"],
+                                     "（替换旧卡 %d 字）" % res["prev_n"]
+                                     if res["replaced"] else ""),
+                                  source="用户", rel=1, seg_bnd=0.0,
+                                  valence=0.0, salience=config.EMO_SAL_BASE)
+            self.dh.store.commit()
+        res["looks_like_card"] = looks_like_card(text)
+        # LLM 读卡打分：把卡里可量化的性格声明落成特质份额（scope='card'），
+        # 撕卡时整批回收——面板显示与卡声明对账，成长层不撒谎。
+        res["scores"] = None
+        if self.llm.configured():
+            try:
+                from dh.growth.card_scores import (build_card_prompt,
+                                                   parse_card_scores,
+                                                   apply_card_traits)
+                _cp = build_card_prompt(text)
+                raw = self.llm.chat(_cp, "只输出 JSON",
+                                    temperature=0, max_tokens=2000)
+                scores = parse_card_scores(raw, text)
+                if not scores:
+                    # deepseek 推理模型偶发跑偏（回推理文本不回 JSON），
+                    # 重试一次——两次都偏才算真偏
+                    raw = self.llm.chat(_cp, "只输出 JSON 数组，不要解释",
+                                        temperature=0, max_tokens=2000)
+                    scores = parse_card_scores(raw, text)
+                if scores:
+                    applied = apply_card_traits(self.dh, scores, time.time())
+                    res["scores"] = applied["applied"]
+                    res["traits_note"] = applied["note"]
+                    _tu = applied.get("tutor") or {}
+                    res["traits_new"] = {k: round(float(v), 3)
+                                         for k, v in (_tu.get("new") or {}).items()}
+                    res["traits_clamped"] = _tu.get("clamped") or []
+            except Exception as exc:            # noqa: BLE001
+                # 打分不是贴卡的必要条件——失败只记录，卡照常生效
+                res["scores_error"] = str(exc)[:120]
+        res["hint"] = ("下一轮对话起生效；想恢复出厂人格就撕掉这张卡。"
+                       + ("性格账本已按卡调整：" + res["traits_note"]
+                          if res.get("traits_note") else ""))
+        return res
+
+    def card_clear(self):
+        """撕卡：恢复出厂人格 + 整批回收卡带来的特质份额。幂等。"""
+        res = self.dh.growth.card.clear()
+        if res.get("removed"):
+            try:
+                from dh.growth.card_scores import revoke_card_traits
+                res["traits_revoked"] = revoke_card_traits(self.dh, time.time())
+            except Exception:                   # noqa: BLE001
+                res["traits_revoked"] = 0
+            with self.dh.store.lock:
+                self.dh.store.add_obs(time.time(), "infer", "tune",
+                                      "【人设卡】撕掉了角色设定，恢复出厂人格",
+                                      source="用户", rel=1, seg_bnd=0.0,
+                                      valence=0.0, salience=config.EMO_SAL_BASE)
+                self.dh.store.commit()
+        return res
+
+    def card_get(self):
+        return self.dh.growth.card.preview()
+
+    def tune_revoke(self, row_id):
+        """撤销一条调教。幂等（照 forget 的纪律：重复撤不抛错）。"""
+        from dh.growth.tune import DirectiveBook
+        try:
+            rid = int(row_id or 0)
+        except (TypeError, ValueError):
+            return dict(error="bad-id")
+        with self.dh.store.lock:
+            book = DirectiveBook(self.dh.store)
+            res = book.revoke(rid)
+            if res.get("revoked"):
+                self.dh.store.commit()
+            return res
 
     # ------------------------------------------------ 语音（CosyVoice）
     def tts_state(self):

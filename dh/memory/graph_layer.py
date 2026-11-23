@@ -81,7 +81,7 @@ class ActivationGraph:
         # share：同实体的记忆两两相连，边权按实体名下条数摊薄（压枢纽）
         rows = self.store.con.execute(
             "SELECT fact_id, entity FROM fact "
-            "WHERE status != 'retracted' ORDER BY fact_id").fetchall()
+            "WHERE status NOT IN ('retracted','rejected') ORDER BY fact_id").fetchall()
         grp = defaultdict(list)
         for r in rows:
             grp[r["entity"]].append(r["fact_id"])
@@ -101,7 +101,7 @@ class ActivationGraph:
         obs2fact = {}
         fr = self.store.con.execute(
             "SELECT fact_id, src_obs FROM fact "
-            "WHERE status != 'retracted'").fetchall()
+            "WHERE status NOT IN ('retracted','rejected')").fetchall()
         for r in fr:
             obs2fact[r["src_obs"]] = r["fact_id"]
         for r in ev_rows:
@@ -177,10 +177,10 @@ class ActivationGraph:
         ph = ",".join("?" * len(ents))
         rows_a = self.store.con.execute(
             "SELECT DISTINCT value FROM fact WHERE entity IN (%s) "
-            "AND predicate LIKE '关系.%%' AND status != 'retracted'" % ph, ents).fetchall()
+            "AND predicate LIKE '关系.%%' AND status NOT IN ('retracted','rejected')" % ph, ents).fetchall()
         rows_b = self.store.con.execute(
             "SELECT DISTINCT entity FROM fact WHERE value IN (%s) "
-            "AND predicate LIKE '关系.%%' AND status != 'retracted'" % ph, ents).fetchall()
+            "AND predicate LIKE '关系.%%' AND status NOT IN ('retracted','rejected')" % ph, ents).fetchall()
         for r in rows_a:
             if r["value"]:
                 ents.append(r["value"])
@@ -190,7 +190,7 @@ class ActivationGraph:
         ents = list(dict.fromkeys(ents))
         q = "SELECT fact_id FROM fact WHERE entity IN (%s) " % (
             ",".join("?" * len(ents)),)
-        q += "AND status != 'retracted'"
+        q += "AND status NOT IN ('retracted','rejected')"
         args = list(ents)
         if predicate:
             q += " AND predicate=?"

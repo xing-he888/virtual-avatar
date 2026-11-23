@@ -34,6 +34,24 @@ class LLMClient:
     def configured(self):
         return bool(self._cfg()["api_key"])
 
+    _CLIENT_KEY_ATTRS = ("api_key", "base_url")
+
+    def _openai_client(self, cfg, timeout):
+        """懒缓存单例 OpenAI 客户端：以前每次调用 new 一个，httpx 连接池
+        随旧对象等 GC——高频调用下 socket 关闭不及时，FD/内存抖动。
+        配置（key/base_url）变了才重建；timeout 用构造时第一次传入的值
+        （httpx 超时是客户端级属性，逐次变化的需求本项目没有）。"""
+        from openai import OpenAI          # 懒 import：没装 openai 时
+                                           # configured() 仍可用（离线模式）
+        client = getattr(self, "_client", None)
+        key = (cfg["api_key"], cfg["base_url"])
+        if client is None or getattr(self, "_client_key", None) != key:
+            client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"],
+                            timeout=timeout)
+            self._client = client
+            self._client_key = key
+        return client
+
     def masked(self):
         """给前端的打码视图：只有 Key 尾 4 位，绝不回传全文。"""
         key = self._cfg()["api_key"]
@@ -51,9 +69,7 @@ class LLMClient:
         cfg = self._cfg()
         if not cfg["api_key"]:
             raise RuntimeError("未配置 API Key")
-        from openai import OpenAI
-        client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"],
-                        timeout=timeout)
+        client = self._openai_client(cfg, timeout)
         kw = dict(model=cfg["model"], messages=messages, max_tokens=max_tokens)
         if temperature is not None:
             kw["temperature"] = temperature
@@ -70,9 +86,7 @@ class LLMClient:
         cfg = self._cfg()
         if not cfg["api_key"]:
             raise RuntimeError("未配置 API Key")
-        from openai import OpenAI
-        client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"],
-                        timeout=timeout)
+        client = self._openai_client(cfg, timeout)
         kw = dict(model=cfg["model"],
                   messages=[{"role": "system", "content": system_prompt},
                             {"role": "user", "content": user_text}],

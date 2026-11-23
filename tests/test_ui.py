@@ -66,10 +66,10 @@ app2.shutdown()
 
 # ---------------------------------------------------------------- 4 工具表
 print("\n[4] LLM 工具表：三个 UI 工具已注册且 schema 收紧")
-names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS]
+names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS.fget(None)]
 for n in ("set_own_avatar", "set_chat_background", "set_presence"):
     ok(n in names, "工具已注册：%s" % n)
-bg_tool = next(t for t in ChatServer.VOICE_TOOLS
+bg_tool = next(t for t in ChatServer.VOICE_TOOLS.fget(None)
                if t["function"]["name"] == "set_chat_background")
 ok(bg_tool["function"]["parameters"]["properties"]["preset"]["enum"]
    == list(ChatServer.UI_BACKGROUNDS.keys()),
@@ -86,7 +86,7 @@ d.store.commit()
 r = app.related_for("说起来老王最近怎么样")
 ok("海淀区" in r and "老王" in r, "激活扩散捞出关联记忆（带来源标签）",
    (r or "")[:40].replace("\n", " / "))
-names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS]
+names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS.fget(None)]
 ok("recall_related" in names, "工具已注册（LLM 自主决定何时联想）")
 ok(app.related_for("完全无关的话题量子涨落") == "",
    "无关联话题诚实返回空（不硬凑）")
@@ -130,7 +130,7 @@ import threading as _th  # noqa: E402
 
 import vision.look as _vlook  # noqa: E402
 
-names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS]
+names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS.fget(None)]
 ok("take_a_look" in names, "眼睛工具已注册（模型自己决定何时看）")
 
 app.CAM_LOOK_TIMEOUT_S = 0.2                      # 测试里超时收短
@@ -275,6 +275,92 @@ h2 = app.history_data(after=oid)
 ok(any(r["oid"] == oid2 for r in h2["history"])
    and all(r["oid"] > oid for r in h2["history"]),
    "after 参数：只回之后的行（增量回填用）")
+
+# ---------------------------------------------------------------- [10] 调教台
+print("\n[10] 调教台：前端接线 / 草案不落库 / 一次性 / 幂等（2026-11-21）")
+import json as _json                                          # noqa: E402
+ST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                  "web", "static")
+_html = open(os.path.join(ST, "index.html"), encoding="utf-8").read()
+_css = open(os.path.join(ST, "style.css"), encoding="utf-8").read()
+_js = open(os.path.join(ST, "app.js"), encoding="utf-8").read()
+# 入口放成长面板底部——顶栏 gear 数必须还是 6（第 7 个会把动作菜单挤满）
+ok(_html.count('class="gear"') == 6, "顶栏仍是 6 个 gear（入口不占顶栏）")
+ok('id="btnTune"' in _html and "教他一个新习惯" in _html,
+   "成长面板底部有调教入口")
+for _id in ("tuneMask", "tuneText", "tuneStep1", "tuneStep2", "tuneStep3",
+            "tuneDraftBody", "tuneActive", "btnTuneTry", "btnTuneCommit",
+            "btnTuneBack", "btnTuneDone", "btnTuneClose", "tuneCount"):
+    ok('id="%s"' % _id in _html, "调教台元素存在：#" + _id)
+# 摘要有 display 的盒子必须自带 [hidden] 规则（本项目硬约定，踩过坑）
+ok(".tune-step[hidden] { display: none; }" in _css,
+   "CSS 有 .tune-step[hidden]（否则 display 盖过 hidden）")
+ok(".tune-input" in _css, "textarea 单独写样式（.modal input 不作用于它）")
+# 两段式：解析与落地是两个独立请求
+ok('fetch("/api/tune/parse"' in _js, "app.js 调 /api/tune/parse")
+ok('fetch("/api/tune/commit"' in _js, "app.js 调 /api/tune/commit")
+ok('fetch("/api/tune/revoke"' in _js, "app.js 调 /api/tune/revoke")
+ok('fetch("/api/tune")' in _js, "app.js 读 /api/tune 列表")
+ok('body: JSON.stringify({ draft_id: tuneDraftId })' in _js,
+   "commit 只传 draft_id（不重传正文——服务端那份才是真值）")
+ok('tuneDraftId = "";' in _js, "草案提交后前端即清 id（防双击重复提交）")
+# 降级文案纪律：不用「失败/错误/无法解析/不支持」。
+# 只查非注释行——注释里写纪律本身（「不说失败」）是允许的。
+# 切片到绑定区为止：调教段之后还有头像/录音等旧代码，它们的文案不归这里管
+_tune_seg = _js[_js.index("---------- 调教台"):_js.index('$("btnSettings")')]
+_tune_js = "\n".join(ln for ln in _tune_seg.splitlines()
+                     if not ln.strip().startswith("//"))
+ok("失败" not in _tune_js and "错误" not in _tune_js,
+   "调教台文案不出现「失败/错误」（用户没做错事）")
+ok("没听懂" in _tune_js or "没拆开" in _tune_js, "降级用「没听懂/没拆开」这类说法")
+ok("这次只能" in _tune_js, "无 Key 时文案是「这次只能按关键词拆」")
+
+# 草案不落库：parse 后库里 directive 表必须还是空的
+_n0 = len(app.dh.store.directive_rows())
+_p1 = app.tune_parse(dict(text="以后说话短一点，不要用感叹号"))
+ok(_p1.get("draft_id"), "parse 返回 draft_id")
+ok(len(app.dh.store.directive_rows()) == _n0, "草案不落库（parse 后账本行数不变）",
+   "%d → %d" % (_n0, len(app.dh.store.directive_rows())))
+# commit 一次性
+_c1 = app.tune_commit(_p1["draft_id"])
+ok(_c1.get("ok") is True, "commit 成功")
+ok(app.tune_commit(_p1["draft_id"]).get("error") == "no-such-draft",
+   "同一 draft 只能提交一次（一次性）")
+# revoke 幂等
+_rid = [r for r in app.tune_list()["tunes"] if r["live"]][0]["id"]
+ok(app.tune_revoke(_rid)["revoked"] is True, "撤销生效条目")
+ok(app.tune_revoke(_rid)["revoked"] is False, "重复撤销幂等不抛错")
+# 容量闸口径
+ok(app.tune_list()["limits"]["active_max"] > 0, "list 报出活跃上限")
+# 草案缓存不住在库里：TTL 与上限都可查
+ok(app._drafts.ttl > 0 and app._drafts.cap > 0, "DraftCache 有 TTL 与容量上限",
+   "ttl=%.0f cap=%d" % (app._drafts.ttl, app._drafts.cap))
+
+# ---------------------------------------------------------------- [11] 人设卡
+print("\n[11] 人设卡：前端接线（2026-11-21）")
+ok('id="btnCard"' in _html, "成长面板有人设卡入口")
+ok('id="cardMask"' in _html, "cardMask 弹窗存在")
+for _id in ("cardText", "cardStep1", "cardStep2", "cardDraftBody",
+            "cardNow", "btnCardTry", "btnCardClear", "btnCardClose",
+            "cardCount", "cardResult"):
+    ok('id="%s"' % _id in _html, "人设卡元素存在：#" + _id)
+ok(".tune-step[hidden] { display: none; }" in _css,
+   "卡段复用 .tune-step 的 [hidden] 硬约定")
+ok(".card-input" in _css, "card-input textarea 样式单独写了")
+ok(".card-now" in _css, "当前卡预览样式存在")
+ok('id="cardText" class="card-input" maxlength="2000"' in _html,
+   "卡输入框上限 2000（与 config.PERSONA_CARD_MAX 一致）")
+ok('fetch("/api/persona/card"' in _js, "app.js 调 /api/persona/card")
+ok('fetch("/api/persona/card/clear"' in _js, "app.js 调 /api/persona/card/clear")
+ok('maxlength="2000"' in _html and 'maxlength="400"' in _html,
+   "两个上限并存：卡 2000 / 逐条调教 400")
+# 动态：贴卡 → 读回 → 撕掉
+_cs = app.card_set(dict(text="【你的信息】姓名：温杳。\n【我的信息】姓名：小林。"))
+ok(_cs["ok"] is True and len(_cs["sections"]) == 2, "API 贴卡（两段）")
+ok(app.card_get()["n"] == len("【你的信息】姓名：温杳。\n【我的信息】姓名：小林。"),
+   "API 读回字数一致")
+ok(app.card_clear()["removed"] is True, "API 撕卡")
+ok(app.card_get() is None, "撕后 None")
 
 app.shutdown()
 print("\n全部通过：%d 项断言" % PASS)

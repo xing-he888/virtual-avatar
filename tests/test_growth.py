@@ -547,4 +547,36 @@ rd2 = DigitalHuman(seed=72)
 ok(reflect_mod.review_once(rd2, _fake_chat, t=1500.0) is None,
    "素材不足（<4 行对话）不硬审")
 
+# ---------------------------------------------------------------- 15 切卡回滚语义
+print("\n[15] 切卡回滚：按「出厂+经历」基准施加，不按上一张卡的残留改（2026-11-28 裁决）")
+from dh.growth.card_scores import (apply_card_traits,            # noqa: E402
+                                   revoke_card_traits,
+                                   _card_applied_net)
+d15b = DigitalHuman(seed=83)
+import time as _t15                                             # noqa: E402
+A0 = d15b.growth.traits.get()["A"]                 # 出厂基线
+d15b.growth.tutor({"A": +0.15}, t=_t15.time())     # 模拟经历漂移：基准 = A0+0.15
+base = A0 + 0.15
+# 卡1：打分 A -0.8 → 先被单维上限钳到 -0.30 实进（want ≠ got，回滚按实进）
+apply_card_traits(d15b, [dict(trait="A", delta=-0.8,
+                              anchor="说话带刺难相处", conf=0.9)], t=_t15.time() + 1)
+a1 = d15b.growth.traits.get()["A"]
+ok(abs(a1 - (base - 0.30)) < 1e-9,
+   "卡1 打分 -0.8 被单维上限钳到 -0.30 实进", f"{a1:+.3f}（基准 {base:+.3f}）")
+net = _card_applied_net(d15b)
+ok(abs(net.get("A", 0) - (a1 - base)) < 1e-9,
+   "meta 记的是实进量（不是打分 delta——want≠got）", str(net))
+# 卡2：打分 A +0.1 —— 回滚卡1 实进回到基准，再 +0.1（旧语义会得 base-0.45+0.1）
+apply_card_traits(d15b, [dict(trait="A", delta=+0.1,
+                              anchor="其实很好说话", conf=0.9)], t=_t15.time() + 2)
+a2 = d15b.growth.traits.get()["A"]
+ok(abs(a2 - (base + 0.1)) < 1e-9,
+   "切卡 = 回滚到基准再施加（不按上一张卡残留改）",
+   f"{a2:+.3f}，基准 {base:+.3f}")
+# 撕卡：恢复到贴卡前
+revoke_card_traits(d15b, t=_t15.time() + 3)
+a3 = d15b.growth.traits.get()["A"]
+ok(abs(a3 - base) < 1e-9, "撕卡恢复到贴卡前水平", f"{a3:+.3f}")
+ok(_card_applied_net(d15b) == {}, "撕卡清空实进量账")
+
 print("\n全部通过：%d 项断言" % PASS)

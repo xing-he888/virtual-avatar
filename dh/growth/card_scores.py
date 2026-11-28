@@ -95,20 +95,30 @@ def parse_card_scores(raw, card_text):
 def apply_card_traits(dh, scores, t):
     """把打分结果落进 directive 账本（scope='card'），并经 tutor 立即生效。
 
+    切卡语义（2026-11-28 用户裁决）：**先回滚旧卡实进量，在无卡基准上
+    施加新卡**——不是按上一张卡的残留值做相对位移。回滚依据 = meta
+    `card_trait_applied` 里记的「实进量」（打分 delta 可能被钳制，want≠got，
+    回滚必须按 got）。撕卡走 revoke_card_traits，同一套回滚。
     返回 dict(applied, note)。与手动调教的区别：key 前缀 `card:`，撕卡时
-    按 scope 整批回收。"""
+    按 source 整批回收。"""
     if not scores:
         return dict(applied=[], note="卡里没有可量化的性格声明")
     from .tune import DirectiveBook
     from ..limbic.persona import Persona
     book = DirectiveBook(dh.store)
-    # 卡是覆盖式：贴新卡前先回收旧卡的份额（账面不累计——重贴 4 次就是
-    # 4 份 -0.27 会把「卡份额」虚报到 -1.1，实际值已被钳住但账面撒谎）
+    # ① 恢复基准：把旧卡实际写入特质的份额撤回（want≠got 时按 got），
+    #    让特质回到「无卡状态」，新卡在干净基准上施加
+    rollback = _card_applied_net(dh)
+    if rollback:
+        Persona(dh).tutor({k: -v for k, v in rollback.items()},
+                          t=t, key="card_revert")
+    # ② 回收旧卡账面行（append-only：插 card_replaced 回执行，原行永留）
     with dh.store.lock:
         for r in book.live_rows():
             if (r["source"] or "") == "card":
                 book.revoke(r["id"], t=t, source="card_replaced")
         dh.store.commit()
+    # ③ 施加新卡 delta
     moves = {}
     applied = []
     for s in scores:
@@ -122,15 +132,42 @@ def apply_card_traits(dh, scores, t):
         applied.append(s)
     # 同维多条合并后再动账（避免多次 update 顶来顶去）
     moves = {k: max(-0.30, min(0.30, v)) for k, v in moves.items()}
-    res = Persona(dh).tutor(moves, t=t, key="card")
+    persona = Persona(dh)
+    before = persona.traits.get()
+    res = persona.tutor(moves, t=t, key="card")
+    # ④ 记录实进量（got = 施加后 - 回滚后）：下次切/撕的回滚依据。
+    #    打分 delta 撞钳制时 want≠got，按 scored 回滚会撒谎
+    after = persona.traits.get()
+    got = {k: round(after[k] - before[k], 4) for k in moves
+           if abs(after[k] - before[k]) > 1e-9}
+    _set_card_applied(dh, got)
     return dict(applied=applied, tutor=res,
                 note="、".join("%s%+.2f(%s)" % (_TRAIT_LABEL[s["trait"]],
                                                s["delta"], s["anchor"][:8])
                                for s in applied))
 
 
+_CARD_APPLIED_KEY = "card_trait_applied"
+
+
+def _card_applied_net(dh):
+    """当前卡实际写入特质的净额（{trait: got}）——切/撕卡的回滚依据。
+    打分 delta 撞钳制时 want≠got，按 scored 回滚会撒谎，所以记实进。"""
+    raw = dh.store.get_meta(_CARD_APPLIED_KEY)
+    if not raw:
+        return {}
+    try:
+        return {k: float(v) for k, v in json.loads(raw).items()}
+    except ValueError:
+        return {}
+
+
+def _set_card_applied(dh, net):
+    dh.store.set_meta(_CARD_APPLIED_KEY, json.dumps(net))
+
+
 def revoke_card_traits(dh, t):
-    """撕卡时整批回收卡带来的特质份额（scope='card' 的活行全部 revoke）。
+    """撕卡：整批回收卡份额 + 按实进量回滚特质（恢复到贴卡前的水平）。
 
     ⚠ 缓存失效必须作用在 Persona 持有的那个实例上：persona.directives
     是长生命周期实例，新建 DirectiveBook 再 invalidate 只清自己的
@@ -140,6 +177,14 @@ def revoke_card_traits(dh, t):
     if book is None:
         from .tune import DirectiveBook
         book = DirectiveBook(dh.store)
+    # ① 回滚实进量：撕卡 = 恢复到贴卡前（用户裁决 2026-11-28）
+    rollback = _card_applied_net(dh)
+    if rollback:
+        from ..limbic.persona import Persona
+        Persona(dh).tutor({k: -v for k, v in rollback.items()},
+                          t=t, key="card_clear")
+    _set_card_applied(dh, {})
+    # ② 回收账面行
     n = 0
     with dh.store.lock:
         for r in book.live_rows():

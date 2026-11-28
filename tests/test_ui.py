@@ -462,5 +462,20 @@ ok(app.card_get()["n"] == len("【你的信息】姓名：温杳。\n【我的�
 ok(app.card_clear()["removed"] is True, "API 撕卡")
 ok(app.card_get() is None, "撕后 None")
 
+# 长卡回归（2026-11-28）：卡 > 900 字预算时截断分支曾有字符串拼接断线——
+# TypeError 被 summary_text 的 except 静默吞掉，整张卡从提示词里蒸发，
+# 用户贴了人设卡小星却用出厂人格答话（实测踩坑）
+from dh.growth.card import PersonaCard as _PC                      # noqa: E402
+from dh.llm_bridge import build_system_prompt as _bsp              # noqa: E402
+_long = "【你的信息】\n姓名：温杳\n性格：测试长卡。\n" + "设定细节。" * 200
+ok(app.card_set(dict(text=_long))["ok"] is True, "贴长卡（超过 900 字预算）")
+blk = _PC(app.dh.store).prompt_block()
+ok("姓名：温杳" in blk and "被截断" in blk, "长卡截断且出声（不静默蒸发）")
+_p = _bsp(app.dh, "介绍一下你的身世")
+ok("按用户贴给你的人设卡扮演" in _p and "姓名：温杳" in _p,
+   "长卡在聊天提示词里真实生效（身份行与卡段同在）")
+ok(app.card_clear()["removed"] is True, "撕长卡")
+ok(app.card_get() is None, "撕后 None（长卡）")
+
 app.shutdown()
 print("\n全部通过：%d 项断言" % PASS)

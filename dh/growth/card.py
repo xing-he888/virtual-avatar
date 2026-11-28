@@ -111,8 +111,11 @@ class PersonaCard:
         budget = config.PERSONA_CARD_PROMPT_BUDGET
         if len(out) > budget:
             out = out[:budget]
-            out += "\n（设定太长，进提示词的部分被截断到 %d 字——完整原文仍在，"
-            "需要时可让用户精简）" % budget
+            # 括号续行让 % 作用于拼接后的整串——裸换行会把第二行变成孤立
+            # 表达式语句，TypeError 被 summary_text 的 except 静默吞掉，
+            # 长卡（>预算）整张从提示词里蒸发（2026-11-28 实测踩坑）
+            out += ("\n（设定太长，进提示词的部分被截断到 %d 字——完整原文仍在，"
+                    "需要时可让用户精简）" % budget)
         return out
 
     def preview(self, limit=200):

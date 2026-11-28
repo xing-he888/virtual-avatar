@@ -142,8 +142,10 @@ function mulberry32(a) {                    // 确定性 PRNG：种子同则序�
 }
 
 // 账本话豁免：改口确认/信条教学/撤回回复这类严肃流程的话不错字、不拆泡。
-// 标记词来自 chat_service 各功能分支的固定模板——同一文本恒同判定。
-const LEDGER_RE = /记进心里|记下了|郑重|教过我|收回|改口|掂量|信条/;
+// 标记词来自 chat_service 各功能分支的固定模板（含歧义收回「收哪条/我不猜」
+// 与确认改口「改了」）——同一文本恒同判定；误豁免（多豁免）无害，
+// 漏豁免（信条原文被打错字）才是坏的，所以词表宁滥勿缺。
+const LEDGER_RE = /记进心里|记下了|郑重|教过我|收回|改口|改了|掂量|信条|收哪条|我不猜/;
 
 // 轻量负向词表：说丧气话时手指更抖（错字率 ×1.8）。确定性信号——
 // 说话那一刻的 PAD 刷新后拿不回来，文本情绪色才是三路一致的调制输入；
@@ -152,9 +154,10 @@ const NEG_WORDS = ["难过", "烦", "累", "委屈", "对不起", "生气", "讨
                    "心疼", "害怕", "担心", "失落", "沮丧", "焦虑", "辛苦",
                    "无聊", "抱歉", "遗憾", "低落", "不安", "哭"];
 
-// 功能词近音/近形替换表：只换不携带事实语义的词
-const TYPO_MAP = [["的", "得"], ["的", "地"], ["得", "的"], ["在", "再"],
-                  ["再", "在"], ["那", "哪"], ["了", "啦"], ["么", "嘛"]];
+// 功能词近音/近形替换表：只换真·同音混淆的字的/得/地、在/再、那/哪。
+// 了→啦、么→嘛 那是语气改写不是错字（「了解→啦解」是硬语义损伤），不要。
+const TYPO_MAP = [["的", "得"], ["的", "地"], ["得", "的"], ["地", "的"],
+                  ["在", "再"], ["再", "在"], ["那", "哪"]];
 const TYPO_PUNCT = "。！？…；，、 \n";
 
 function splitSentences(text) {
@@ -172,7 +175,7 @@ function splitReply(text, oid) {
   const t = text.trim();
   if (t.length < 40) return [t];
   const sents = splitSentences(t);
-  if (sents.length < 2) return [t];
+  if (sents.length < 2 || sents.length > 60) return [t];   // 超长不拆（枚举护栏）
   // 拆 2 还是 3 段：oid 哈希定——同一条消息永远同拆法
   let n = (hashSeed(String(oid)) & 1) === 1 ? 3 : 2;
   if (sents.length < n) n = sents.length;
@@ -210,9 +213,15 @@ function applyTypos(text, oid, idx) {
   for (let i = 1; i < text.length; i++) {            // 句首字与标点不动
     const ch = text[i];
     if (TYPO_PUNCT.includes(ch)) continue;
-    if (TYPO_MAP.some(([a]) => a === ch)) spots.push(i);
+    if (!TYPO_MAP.some(([a]) => a === ch)) continue;
+    // 叠字守卫：替换后不与邻字成「地地/得得」这类怪形
+    const targets = TYPO_MAP.filter(([a]) => a === ch).map(([, b]) => b);
+    if (targets.some((b) => text[i - 1] === b || text[i + 1] === b)) continue;
+    spots.push(i);
   }
-  if (!spots.length || rnd() > text.length * rate) return text;
+  if (!spots.length) return text;
+  // 期望错字数 = 长度×率，封顶 0.85——长段也不必每段必错
+  if (rnd() > Math.min(text.length * rate, 0.85)) return text;
   const pos = spots[Math.floor(rnd() * spots.length)];
   const alts = TYPO_MAP.filter(([a]) => a === text[pos]).map(([, b]) => b);
   return text.slice(0, pos) + alts[Math.floor(rnd() * alts.length)] + text.slice(pos + 1);
@@ -440,7 +449,9 @@ async function send() {
       const segs = styleSegments(data.text || data.reply || "", oid);
       const bubbles = [addBubble("xiaoxing", "", data)];
       for (let i = 1; i < segs.length; i++) {
-        bubbles.push(appendSegment(bubbles[0], segs[i]));
+        // 建空泡——文字全部交给 typeOut 逐字打（appendSegment 的静态路径
+        // 才带全文；活路径预渲染全文会剧透，且 typeOut 是追加语义会翻倍）
+        bubbles.push(appendSegment(bubbles[0], ""));
       }
       // 回复延迟里带一点"想想"的停顿：唤醒低时更从容（克制的表达）
       const preDelay = 220 + 260 * Math.max(0, 1 - Math.abs(data.mood.a));

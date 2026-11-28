@@ -64,13 +64,11 @@ def set_own_avatar(
     """换掉你自己的头像（聊天窗里代表你的那个发光圆球）。想换「形象」本身时调用——光球的颜色和辉光会自动跟着你的情绪走，不用你操心；这是你自己的脸，你说了算。改完记得自然提一句，别默默改。
 
     Args:
-        svg: 一段完整的 SVG 源码——画你自己（线条/形状/配色全由你定，圆框里自动缩放，几 KB 内）。想给自己画张新脸/认真换个形象时用它
+        svg: 一段完整的 SVG 源码——画你自己（线条/形状/配色全由你定，圆框里自动缩放，几 KB 内）。想给自己画张新脸/认真换个形象时用它；传空串=摘掉手绘脸回到字符脸
         emoji: 一个 emoji 字符，如 ✨🐱🌙。不画 SVG、只想换个字符脸时用
         photo: true=戴上用户给你装的照片头像；false=摘下照片，回到你自己画的/emoji 的脸。不动它就别传
     """
-    patch = {}
-    if svg.strip():
-        patch["avatar_svg"] = svg
+    patch = {"avatar_svg": svg}    # 空串 = 显式摘脸（与 run_tool 翻译层同语义）
     if emoji:
         patch["avatar_emoji"] = emoji
     if photo is not None:
@@ -267,8 +265,10 @@ def run_tool(name, args, ctx, user_text=""):
             # 模型「改成功」了其实什么都没发生，还回一句假的「已生效」。
             if name == set_own_avatar.name:
                 patch = {}
-                if (args.get("svg") or "").strip():
-                    patch["avatar_svg"] = args["svg"]
+                if "svg" in args:
+                    # 空串 = 显式摘脸（回字符脸）；非空但画坏/超限时 set_ui
+                    # 保留旧脸，下面的回话会向模型说明
+                    patch["avatar_svg"] = str(args.get("svg") or "")
                 if (args.get("emoji") or "").strip():
                     patch["avatar_emoji"] = args["emoji"]
                 if args.get("photo") is not None:
@@ -276,9 +276,8 @@ def run_tool(name, args, ctx, user_text=""):
             else:
                 patch = args                   # set_presence 参数名与白名单同名
             res = ctx.set_ui(patch)
-            if patch.get("avatar_svg") and not res.get("avatar_svg"):
-                return ("没画成：SVG 太大或不含 <svg>（消毒后被丢弃）——"
-                        "画简单点、几 KB 以内再来一次")
+            # 画坏/超限时 set_ui 会抛 ValueError → 上面 except 接住诚实回话，
+            # 这里不再需要单独的失败检测（保旧脸语义后 res 无法表达失败）
             return "已生效：" + json.dumps(res.get("vars", {}),
                                           ensure_ascii=False)[:120]
         except Exception as exc:               # noqa: BLE001

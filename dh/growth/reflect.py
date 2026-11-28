@@ -33,12 +33,14 @@ def review_once(dh, chat_fn, t=None):
     跳过，不编造）。chat_fn(system, user) -> str 由宿主注入，异常自己兜。"""
     t = time.time() if t is None else t
     store = dh.store
-    last = store.get_meta("self_reflect_at")
-    if last and t - float(last) < config.SELF_REFLECT_INTERVAL_S:
-        return None
-    # 水位在决定审查时就推进：LLM 出语无值也算「这轮审过了」，
-    # 否则失败会在每个循环拍重试成刷屏
-    store.set_meta("self_reflect_at", t)
+    with store.lock:
+        last = store.get_meta("self_reflect_at")
+        if last and t - float(last) < config.SELF_REFLECT_INTERVAL_S:
+            return None
+        # 水位在决定审查时就推进：LLM 出语无值也算「这轮审过了」，
+        # 否则失败会在每个循环拍重试成刷屏。get/set 都在锁内——meta 本身
+        # 不带锁，锁外写会提前提交聊天线程的在途事务（set_ui 同款坑）
+        store.set_meta("self_reflect_at", t)
 
     # 素材：最近一轮对话原文（用户行+小星行成对看，单独看自己会断章）
     with store.lock:
@@ -72,8 +74,8 @@ def review_once(dh, chat_fn, t=None):
     except Exception:                     # noqa: BLE001
         return None                       # LLM 侧任何意外都诚实跳过
     claim = raw.strip().strip("\"「」'“”").splitlines()[0].strip() if raw else ""
-    if not claim or claim.startswith("无") or len(claim) > 40:
-        return None
+    if not claim or claim in ("无", "没有", "无需记录") or len(claim) > 40:
+        return None                       # 精确匹配：别误杀「无聊时我会…」
 
     with store.lock:
         if any(claim[:12] == r[1][:12] for r in store.self_narrs()):

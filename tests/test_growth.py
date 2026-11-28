@@ -486,27 +486,27 @@ def _ts_at(hour):
                          lt.tm_wday, lt.tm_yday, -1))
 
 
-d13 = DigitalHuman(seed=61)
-d13.growth.stage_info = lambda: {"wander": True, "name": "测试"}  # 越过初生期阶段门
-o13 = d13.store.add_obs(100.0, "told", "text", "老王住在海淀区", source="用户")
-d13.store.write_fact("老王", "住址", "海淀区", 1.0, o13, rel=1)
-d13.store.commit()
-w_night = d13.idle(t=_ts_at(23))["wander"]
+wd = DigitalHuman(seed=61)
+wd.growth.stage_info = lambda: {"wander": True, "name": "测试"}  # 越过初生期阶段门
+o13 = wd.store.add_obs(100.0, "told", "text", "老王住在海淀区", source="用户")
+wd.store.write_fact("老王", "住址", "海淀区", 1.0, o13, rel=1)
+wd.store.commit()
+w_night = wd.idle(t=_ts_at(23))["wander"]
 ok(w_night.get("deep") is True, "深夜（23 点，跨夜窗内）→ 深游移（轮数/每轮放大）")
-w_day = d13.idle(t=_ts_at(14))["wander"]
+w_day = wd.idle(t=_ts_at(14))["wander"]
 ok(w_day.get("deep") is False, "白天（14 点）→ 轻游移（deep=False）")
 
 # ---------------------------------------------------------------- 14 表达自反思
 print("\n[14] 表达自反思：审自己的回复 → 自我认知沉淀（stub 注入，不真调 LLM）")
 from dh.growth import reflect as reflect_mod                    # noqa: E402
 
-d14 = DigitalHuman(seed=71)
+rd = DigitalHuman(seed=71)
 for i in range(6):
-    d14.store.add_obs(100.0 + i * 2, "told", "text", "用户的话%d" % i,
-                      source="用户")
-    d14.store.add_obs(100.0 + i * 2 + 1, "told", "text",
-                      "小星的回复%d，说得挺长" % i, source="小星")
-d14.store.commit()
+    rd.store.add_obs(100.0 + i * 2, "told", "text", "用户的话%d" % i,
+                     source="用户")
+    rd.store.add_obs(100.0 + i * 2 + 1, "told", "text",
+                     "小星的回复%d，说得挺长" % i, source="小星")
+rd.store.commit()
 _calls = []
 
 
@@ -515,37 +515,36 @@ def _fake_chat(sys_p, usr_p):
     return "我最近回复偏长，要记得收着点"
 
 
-claim = reflect_mod.review_once(d14, _fake_chat, t=1000.0)
+claim = reflect_mod.review_once(rd, _fake_chat, t=1000.0)
 ok(claim is not None and "回复偏长" in claim, "自反思产出一句自我认知", claim or "")
-ok(any("回复偏长" in r[1] for r in d14.store.self_narrs()), "结论已进 self_narr")
-row14 = [r for r in d14.store.self_narrs() if "回复偏长" in r[1]][0]
+ok(any("回复偏长" in r[1] for r in rd.store.self_narrs()), "结论已进 self_narr")
+row14 = [r for r in rd.store.self_narrs() if "回复偏长" in r[1]][0]
 ok(abs(row14[2] - config.SELF_REFLECT_WEIGHT) < 1e-9,
    "权重 = SELF_REFLECT_WEIGHT（低于里程碑 0.8）", "%.2f" % row14[2])
-ok(float(d14.store.get_meta("self_reflect_at")) == 1000.0,
+ok(float(rd.store.get_meta("self_reflect_at")) == 1000.0,
    "meta 水位推进（审过就记账；meta 值是字符串，读侧 float 化）")
 ok("性格" in _calls[0][0] and "信条" in _calls[0][1],
    "对照材料带人格与信条（只读，绝不被自反思改写）")
-ok(reflect_mod.review_once(d14, _fake_chat, t=1100.0) is None,
+ok(reflect_mod.review_once(rd, _fake_chat, t=1100.0) is None,
    "没到节奏（interval 内）不重跑")
-d14.store.set_meta("self_reflect_at", 0.0)
-ok(reflect_mod.review_once(d14, _fake_chat, t=1200.0) is None,
-   "同前缀去重：说过了的话不重复记")
-ok(len([r for r in d14.store.self_narrs() if "回复偏长" in r[1]]) == 1,
+ok(reflect_mod.review_once(rd, _fake_chat, t=3000.0) is None,
+   "同前缀去重：说过了的话不重复记（节奏门已放行，2000s ≥ 1800s）")
+ok(len([r for r in rd.store.self_narrs() if "回复偏长" in r[1]]) == 1,
    "self_narr 只有一行（容量治理）")
-d14.store.set_meta("self_reflect_at", 0.0)
-ok(reflect_mod.review_once(d14, lambda s, u: "无", t=1300.0) is None,
+ok(reflect_mod.review_once(rd, lambda s, u: "无", t=5000.0) is None,
    "LLM 说「无」→ 诚实跳过，不硬编")
-d14.store.set_meta("self_reflect_at", 0.0)
 
 
 def _boom(s, u):
     raise RuntimeError("网络炸了")
 
 
-ok(reflect_mod.review_once(d14, _boom, t=1400.0) is None,
+ok(reflect_mod.review_once(rd, _boom, t=7000.0) is None,
    "LLM 异常诚实跳过（不炸宿主线程）")
-d14b = DigitalHuman(seed=72)
-ok(reflect_mod.review_once(d14b, _fake_chat, t=1500.0) is None,
+ok(float(rd.store.get_meta("self_reflect_at")) == 7000.0,
+   "失败也消费水位（审查设计：失败不重试成刷屏）")
+rd2 = DigitalHuman(seed=72)
+ok(reflect_mod.review_once(rd2, _fake_chat, t=1500.0) is None,
    "素材不足（<4 行对话）不硬审")
 
 print("\n全部通过：%d 项断言" % PASS)

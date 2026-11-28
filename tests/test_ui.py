@@ -76,10 +76,31 @@ app.set_ui({"avatar_svg": '<svg><a xlink:href="javascript:alert(1)">'
 ok("javascript" not in app.ui_config()["avatar_svg"].lower(), "javascript: 协议剥除")
 app.set_ui({"avatar_svg": '<svg><image href="https://evil.example/x.png"/></svg>'})
 ok("https" not in app.ui_config()["avatar_svg"].lower(), "外链引用剥除（不发外联请求）")
-app.set_ui({"avatar_svg": "这不是一段 SVG，就是一段话"})
-ok(app.ui_config()["avatar_svg"] == "", "没画出 SVG → 空串（前端回退 emoji 脸）")
-app.set_ui({"avatar_svg": "<svg>" + "<circle/>" * 5000 + "</svg>"})
-ok(app.ui_config()["avatar_svg"] == "", "超限（>6KB）→ 空串，诚实降级不报错")
+app.set_ui({"avatar_svg": '<svg><style>@import "https://evil.example/x.css"'
+                          '</style><rect width="4" height="4"/></svg>'})
+kept = app.ui_config()["avatar_svg"]
+ok("@import" not in kept and "<rect" in kept, "<style> 块整块剥除（@import 无处藏身）")
+app.set_ui({"avatar_svg": '<svg><a xlink:href="&#106;avascript:alert(1)">'
+                          '<text>x</text></a></svg>'})
+ok("javascript" not in app.ui_config()["avatar_svg"].lower(),
+   "实体编码的 javascript: 也被 href 白名单拍平")
+app.set_ui({"avatar_svg": CLEAN})
+_before_svg = app.ui_config()["avatar_svg"]
+try:
+    app.set_ui({"avatar_svg": "这不是一段 SVG，就是一段话"})
+    ok(False, "画坏（非 SVG）应当被拒绝")
+except ValueError:
+    ok(True, "画坏（非 SVG）→ 抛错拒绝，旧脸未动")
+ok(app.ui_config()["avatar_svg"] == _before_svg,
+   "画坏拒绝后旧脸还在（不悄悄清空现有头像）")
+try:
+    app.set_ui({"avatar_svg": "<svg>" + "<circle/>" * 5000 + "</svg>"})
+    ok(False, "超限（>6KB）应当被拒绝")
+except ValueError:
+    ok(True, "超限（>6KB）→ 同样抛错拒绝")
+ok(app.ui_config()["avatar_svg"] == _before_svg, "超限拒绝后旧脸还在")
+app.set_ui({"avatar_svg": ""})
+ok(app.ui_config()["avatar_svg"] == "", "显式传空串 → 摘掉手绘脸（回字符脸）")
 app.set_ui({"avatar_svg": CLEAN, "avatar_emoji": "🌙"})
 c = app.ui_config()
 ok(c["avatar_svg"] == CLEAN and c["avatar_emoji"] == "🌙", "SVG 与 emoji 两通道并存")
@@ -132,10 +153,14 @@ ok(app.ui_config()["avatar_emoji"] == "🌟" and app.ui_config()["avatar_img"] =
 ok("已生效" in res, "真生效才回「已生效」")
 res = run_tool("set_own_avatar", {"svg": "<svg><circle/></svg>" * 900},
                _TC(set_ui=app.set_ui))
-ok("没画成" in res, "超限 SVG 诚实回话（不再假报已生效）", res[:60])
+ok("没改成" in res, "超限 SVG 诚实回话（旧脸未动，不再假报已生效）", res[:60])
+res = run_tool("set_own_avatar", {"svg": ""}, _TC(set_ui=app.set_ui))
+ok("已生效" in res and app.ui_config()["avatar_svg"] == "",
+   "svg 传空串 = 显式摘脸（模型有路退档回字符脸）")
 ok(run_tool("set_chat_background", {"preset": "ink"}, _TC(set_ui=app.set_ui))
    == "未知工具", "退役工具被调 → 诚实「未知工具」（模型能立刻知道该放弃）")
-app.set_ui({"avatar_img": 0, "avatar_svg": ""})   # 复位：别让 [4] 的开关泄进 [6]
+app.set_ui({"avatar_img": 0, "avatar_svg": "", "avatar_emoji": "🙂"})
+# 复位：别让 [4] 的开关/脸泄进 [6]
 
 # ---------------------------------------------------------------- 5 对话内自动联想
 print("\n[5] recall_related：联想从按钮变成对话内自主行为")
@@ -401,6 +426,15 @@ ok(app.tune_list()["limits"]["active_max"] > 0, "list 报出活跃上限")
 # 草案缓存不住在库里：TTL 与上限都可查
 ok(app._drafts.ttl > 0 and app._drafts.cap > 0, "DraftCache 有 TTL 与容量上限",
    "ttl=%.0f cap=%d" % (app._drafts.ttl, app._drafts.cap))
+
+# 前端确定性样式（回复分段+错字，2026-11-28）：三件套与豁免词表源码级锁定
+# ——审查 P2-8 的教训：活路径双份文字的 P0 正是漏在「样式算法零测试覆盖」
+ok("function styleSegments" in _js and "function splitReply" in _js
+   and "function applyTypos" in _js, "前端样式三件套就位（确定性纯函数）")
+ok("hashSeed" in _js and "mulberry32" in _js,
+   "确定性 PRNG 就位（活渲染/刷新/对账三路一致的根）")
+ok("LEDGER_RE" in _js and "记进心里" in _js and "改口" in _js,
+   "账本话豁免词表在前端（严肃流程不错字不拆泡）")
 
 # ---------------------------------------------------------------- [11] 人设卡
 print("\n[11] 人设卡：前端接线（2026-11-21）")

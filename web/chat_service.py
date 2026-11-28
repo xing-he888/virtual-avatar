@@ -102,20 +102,26 @@ AVATAR_SVG_MAX = 6144
 # （只开了没闭的、自闭合的、孤儿闭合标签）。单段式用 /?> 兜底会被开标签
 # 自己的 > 抢先命中，只剥掉 <script> 留下正文——实测踩过。
 _SVG_BLOCK_RE = re.compile(
-    r"<\s*(script|foreignObject|iframe|embed|object|use)\b[^>]*>[\s\S]*?"
-    r"</\s*\1\s*>", re.I)
+    r"<\s*(script|foreignObject|iframe|embed|object|use|style)\b[^>]*>"
+    r"[\s\S]*?</\s*\1\s*>", re.I)
 _SVG_TAG_RE = re.compile(
-    r"</?\s*(script|foreignObject|iframe|embed|object|use)\b[^>]*?/?>", re.I)
+    r"</?\s*(script|foreignObject|iframe|embed|object|use|style)\b[^>]*?/?>",
+    re.I)
 _SVG_EVENT_RE = re.compile(r"\son[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
 _SVG_JS_RE = re.compile(r"javascript\s*:", re.I)
 _SVG_EXTREF_RE = re.compile(
     r"(href|xlink:href|src)\s*=\s*[\"'](?:https?:)?//[^\"']*[\"']", re.I)
+# href 白名单：只留 # 开头的文档内片段引用——javascript:/data:/实体编码
+# （&#106;avascript:）等一切花活统一拍成 "#"，比逐种追杀省心
+_SVG_HREF_RE = re.compile(
+    r"(href|xlink:href)\s*=\s*([\"'])(?!#)[^\"']*\2", re.I)
 _SVG_CSSURL_RE = re.compile(r"url\(\s*[\"']?(?:https?:)?//[^)]*\)", re.I)
 
 
 def sanitize_avatar_svg(svg):
     """LLM 手绘 SVG 头像入库前消毒：剥可执行容器/事件/外链，限长。
-    返回消毒后的源码；没画出 SVG 或超限返回 ""（前端回退 emoji 脸）。"""
+    返回消毒后的源码；没画出 SVG 或超限返回 ""（调用方保留旧脸，
+    run_tool 的回话会向模型说明——不悄悄清空）。"""
     svg = (svg or "").strip()
     if not svg or len(svg.encode("utf-8")) > AVATAR_SVG_MAX:
         return ""
@@ -126,6 +132,7 @@ def sanitize_avatar_svg(svg):
     svg = _SVG_EVENT_RE.sub("", svg)
     svg = _SVG_JS_RE.sub("", svg)
     svg = _SVG_EXTREF_RE.sub("", svg)
+    svg = _SVG_HREF_RE.sub(lambda m: m.group(1) + '="#"', svg)
     svg = _SVG_CSSURL_RE.sub("url()", svg)
     return svg if "<svg" in svg.lower() else ""
 
@@ -435,7 +442,15 @@ class ChatServer:
                     cfg["avatar_emoji"] = av       # 单个 emoji/字符，防塞一整段话
             sv = patch.get("avatar_svg")
             if sv is not None:                     # LLM 手绘头像：消毒后入库
-                cfg["avatar_svg"] = sanitize_avatar_svg(str(sv))
+                if not str(sv).strip():
+                    cfg["avatar_svg"] = ""         # 空串 = 显式摘脸（回字符脸）
+                else:
+                    clean = sanitize_avatar_svg(str(sv))
+                    if not clean:
+                        # 画坏/超限：抛错让 run_tool 诚实回话——旧脸不动
+                        # （不悄悄清空现有头像，审查 P2-7）
+                        raise ValueError("SVG 画坏或超限（>6KB），旧脸未动")
+                    cfg["avatar_svg"] = clean
             if patch.get("background") in self.UI_BACKGROUNDS:
                 cfg["background"] = patch["background"]
             if patch.get("avatar_img") is not None:
@@ -1189,9 +1204,14 @@ class ChatServer:
             rec2 = self._challenge_confirm(text)
             if rec2 is not None:
                 with dh.store.lock:
-                    self._ensure_heard(dh.hear(rec2["text"], speaker="小星",
-                                               t=time.time() + 0.01),
-                                       rec2["text"], "小星", time.time() + 0.01)
+                    hear_out2 = self._ensure_heard(
+                        dh.hear(rec2["text"], speaker="小星",
+                                t=time.time() + 0.01),
+                        rec2["text"], "小星", time.time() + 0.01)
+                    # reply_oid 回填：前端确定性样式以 oid 为种子——不回填
+                    # 的话活渲染拿空串、刷新拿真实 obs_id，同一条消息两副脸
+                    rec2["reply_oid"] = ((hear_out2 or {}).get("obs_ids")
+                                         or [None])[0]
                     dh.store.commit()       # 确认改口即落盘
                 rec2["mood"] = mood_snapshot(dh)
                 self.history.extend([dict(role="user", text=text, t=0), rec2])
@@ -2096,6 +2116,7 @@ class ChatServer:
             acc = {}
             frontier = list(ents)
             used_ents = set(ents)
+            tried = set(ents)               # 查过实体的候选串不再重复解析
             for _ in range(max(1, config.RECALL_DIG_DEPTH)):
                 if not frontier:
                     break
@@ -2110,8 +2131,9 @@ class ChatServer:
                     if row is None:
                         continue
                     for cand in (row["entity"], row["value"]):
-                        if not cand or cand in used_ents:
+                        if not cand or cand in tried:
                             continue
+                        tried.add(cand)     # 解析过一次的串不重查（有界）
                         found = dh.ex.find_entities(cand)
                         canon = found[0][2] if found else None
                         if canon is None and cand in dh.ex.alias:
@@ -2119,17 +2141,23 @@ class ChatServer:
                         if canon and canon not in used_ents:
                             used_ents.add(canon)
                             frontier.append(canon)
-            # ② question 语义检索并入候选（真嵌入模型才做，hash 向量是噪音；
-            #    语义路出语不碍扩散路——诚实降级）
-            if question.strip() and getattr(dh.retriever.embed_fn,
-                                            "model_name", None):
-                try:
-                    for kind, rid, _score in dh.retriever.recall(
-                            query_text=question)[:4]:
-                        if kind == "fact" and int(rid) not in acc:
-                            acc[int(rid)] = 0.5     # 中位激活：排在扩散结果之后
-                except Exception:                   # noqa: BLE001
-                    pass
+            # ② question 语义检索并入候选：真嵌入模型才做（hash256 向量的
+            #    相似度是噪音，embed.py 给两种嵌入都挂了 model_name，必须
+            #    显式排除）；语义路出语不碍扩散路——诚实降级
+            if question.strip():
+                _model = getattr(dh.retriever.embed_fn, "model_name", "")
+                if _model and _model != "hash256":
+                    try:
+                        # 锚定本轮扩散分布的中位（top6 的第 4 名），语义命中
+                        # 排中不排首——常数 0.5 会随种子数漂移
+                        vals = sorted(acc.values(), reverse=True)
+                        anchor = vals[min(3, len(vals) - 1)] if vals else 0.5
+                        for kind, rid, _score in dh.retriever.recall(
+                                query_text=question)[:4]:
+                            if kind == "fact" and int(rid) not in acc:
+                                acc[int(rid)] = anchor
+                    except Exception:               # noqa: BLE001
+                        pass
             if not acc:
                 return ""
             lines = []
@@ -2170,9 +2198,13 @@ class ChatServer:
                 [k for k in dh.ex.alias if k in text]
         if focus.strip():
             named = {e[2] for e in dh.ex.find_entities(focus)}
+            # 子串匹配带最小长度护栏（focus 是模型可控输入，「王」这类单字
+            # 会把整个姓氏圈全召来）
             named.update(k for k in dh.ex.alias
-                         if k in focus
-                         or any(n and n in focus for n in dh.ex.alias[k]))
+                         if len(k) >= 2 and (k in focus
+                                             or any(n and len(n) >= 2
+                                                    and n in focus
+                                                    for n in dh.ex.alias[k])))
             for canon in named:
                 if canon not in ents:
                     ents.append(canon)

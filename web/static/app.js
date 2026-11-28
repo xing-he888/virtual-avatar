@@ -23,9 +23,12 @@ const ICON_MUTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" st
 
 function applyMood(m) {
   document.documentElement.style.setProperty("--mood-hue", moodHue(m.p));
-  document.documentElement.style.setProperty("--mood-glow", Math.max(0, m.a).toFixed(2));
-  // 图片头像模式：情绪只走辉光和「心情」章，不把头像换回 emoji
-  if (!$("avatar").querySelector("img")) $("avatar").textContent = m.emoji;
+  // 辉光 = 唤醒 × 增益（ui_config.mood_glow，set_presence 调的是这个幅度；
+  // 增益 0.5 → ×1 原样跟随，调大调小是「张扬/内敛」而不是开关情绪）
+  const glow = Math.min(1, Math.max(0, m.a) * glowGain * 2).toFixed(2);
+  document.documentElement.style.setProperty("--mood-glow", glow);
+  // 照片/手绘头像模式：情绪只走色相和辉光（光球的呼吸），不把脸换回 emoji
+  if (!$("avatar").querySelector("img,svg")) $("avatar").textContent = m.emoji;
   $("moodLabel").textContent = "心情：" + m.label;
   trail.push({ p: m.p, a: m.a });
   if (trail.length > 90) trail.shift();
@@ -66,9 +69,13 @@ function chip(cls, text) {
 }
 
 // ---------- 头像 ----------
-// ui_config.avatar_img 开（用户装了图片头像）时，小星的聊天气泡也用照片；
+// 身份三通道，优先级从高到低：avatar_img（用户装的照片）> avatar_svg
+// （小星自己画的，服务端已消毒）> avatar_emoji（字符脸）。
+// ui_config.avatar_img 开时，小星的聊天气泡也用照片；
 // 用户自己的 🧑 和游移的 💭 是标记不是身份，保持 emoji。
 let avatarImgOn = false;
+let avatarSvg = "";         // 小星手绘的 SVG 源码（ui_config.avatar_svg 送达）
+let glowGain = 0.5;         // 辉光增益（ui_config.mood_glow；唤醒×增益×2 = 实际辉光）
 let avatarV = 0;            // 头像图版本：每次换图 +1 拍（?v=），img 才会重新拉
 const avatarURL = () => (avatarV ? "/avatar.jpg?v=" + avatarV : "/avatar.jpg");
 
@@ -86,9 +93,17 @@ function setAvatarImg(av) {
   if (img.getAttribute("src") !== url) img.src = url;
 }
 
+// 手绘头像的统一画法：innerHTML 整体替换（换新 SVG 时旧脸/旧 img 一起清掉）；
+// 源码在服务端入库前已消毒（剥脚本/事件/外链），前端只管画。
+function setAvatarSvg(av, force) {
+  if (!force && av.querySelector("svg")) return;
+  av.innerHTML = avatarSvg;
+}
+
 function paintAvatarEl(av, emoji) {
   av.dataset.emoji = emoji || "🙂";
   if (avatarImgOn) setAvatarImg(av);
+  else if (avatarSvg) setAvatarSvg(av, true);
   else av.textContent = av.dataset.emoji;
 }
 
@@ -96,6 +111,7 @@ function repaintAvatars() {
   document.querySelectorAll(".msg .avatar").forEach((av) => {
     if (av.dataset.user) return;                       // 用户的头像不动
     if (avatarImgOn) setAvatarImg(av);
+    else if (avatarSvg) setAvatarSvg(av, true);
     else av.textContent = av.dataset.emoji || "🙂";
   });
 }
@@ -417,6 +433,9 @@ function setThemeIcon(background) {
   const b = $("btnTheme");
   if (!b) return;
   b.innerHTML = currentBg === "ink" ? ICON_SUN : ICON_MOON;
+  // 弹层当前项高亮（弹层晚于本函数定义，轮询首拍它可能还没挂上——判空兜底）
+  document.querySelectorAll(".bg-menu button").forEach((x) =>
+    x.classList.toggle("on", x.dataset.bg === currentBg));
 }
 
 function applyUI(ui) {
@@ -425,20 +444,25 @@ function applyUI(ui) {
   const imgOn = !!ui.avatar_img;
   const flipped = imgOn !== avatarImgOn;
   avatarImgOn = imgOn;
+  if (ui.mood_glow != null) glowGain = ui.mood_glow;
+  const newSvg = ui.avatar_svg || "";
+  const svgChanged = newSvg !== avatarSvg;
+  avatarSvg = newSvg;
   if (imgOn) {
     // 图片头像：圆框里塞 <img>（情绪辉光/色相环继续作用在框上）。
     // 一次渲染成 img 后，applyMood 的 emoji 轮询就不该再覆盖它；
     // 换了新图时靠 avatarURL() 的 ?v= 版本号让 img 重新拉
     setAvatarImg(av);
+  } else if (avatarSvg) {
+    // 手绘头像：圆框里塞小星自己画的 SVG（源码服务端已消毒）
+    setAvatarSvg(av, true);
   } else if (ui.avatar_emoji) {
     av.textContent = ui.avatar_emoji;
   }
-  if (flipped) repaintAvatars();   // 开关切换时，已有聊天气泡的头像一起刷
+  if (flipped || (svgChanged && !imgOn)) repaintAvatars();   // 已有聊天气泡的头像一起刷
   const r = document.documentElement.style;
   const vars = ui.vars || {};
   for (const k in vars) r.setProperty(k, String(vars[k]));
-  if (ui.avatar_hue != null) r.setProperty("--avatar-hue", String(ui.avatar_hue));
-  if (ui.mood_glow != null) r.setProperty("--mood-glow", String(ui.mood_glow));
   setThemeIcon(ui.background);
 }
 
@@ -1286,19 +1310,42 @@ $("btnCardClear").addEventListener("click", cardClear);
 $("btnCardDone").addEventListener("click", () => { $("cardMask").hidden = true; });
 $("cardText").addEventListener("input", cardGuard);
 
-// 白底/黑底切换：简白(deepspace) ↔ 墨黑(ink)，走小星自己的 /api/ui 通道，
-// 偏好落 meta 全端同步（桌面版下一拍跟随）。
+// 主题选择器：六预设全开（2026-11-28 裁决：背景归用户——模型不再有背景工具；
+// 之前 aurora/sunrise/mist/neon 四个预设没有任何入口，纯死 UI）。走小星自己的
+// /api/ui 通道，偏好落 meta 全端同步（桌面版下一拍跟随）。
 // 响应里就是解析好的全套主题——立即 applyUI，不等 4 秒一轮的状态轮询
 // （用户实测：等轮询每次点击要白等好几秒）。
-$("btnTheme").addEventListener("click", async () => {
-  const bg = currentBg === "ink" ? "deepspace" : "ink";
-  try {
-    const cfg = await (await fetch("/api/ui", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ background: bg }),
-    })).json();
-    applyUI(cfg);      // 立即换装；setThemeIcon 同步更新 currentBg
-  } catch (e) { /* 网络异常：下一拍轮询兜底 */ }
+const BG_PRESETS = [
+  ["deepspace", "简白"], ["ink", "墨黑"], ["aurora", "极光"],
+  ["sunrise", "暖阳"], ["mist", "晨雾"], ["neon", "蔷薇"],
+];
+const bgMenu = document.createElement("div");
+bgMenu.className = "bg-menu";
+bgMenu.hidden = true;
+BG_PRESETS.forEach(([key, name]) => {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = name;
+  b.dataset.bg = key;
+  b.addEventListener("click", async () => {
+    bgMenu.hidden = true;
+    try {
+      const cfg = await (await fetch("/api/ui", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ background: key }),
+      })).json();
+      applyUI(cfg);    // 立即换装；setThemeIcon 同步更新 currentBg 与高亮
+    } catch (e) { /* 网络异常：下一拍轮询兜底 */ }
+  });
+  bgMenu.appendChild(b);
+});
+$("btnTheme").after(bgMenu);
+$("btnTheme").addEventListener("click", (e) => {
+  e.stopPropagation();
+  bgMenu.hidden = !bgMenu.hidden;
+});
+document.addEventListener("click", (e) => {
+  if (!bgMenu.hidden && !bgMenu.contains(e.target)) bgMenu.hidden = true;
 });
 // 识海开在聊天窗内的嵌入式面板（2026-11-15 用户裁决：不再开独立窗口）：
 // iframe 承载 /sea——聊天页原地不动，在途请求永远不被掐断，也没有第二
@@ -1426,7 +1473,7 @@ $("picPreview").querySelector(".pic-x").addEventListener("click", clearPreview);
 // ---------- 换头像（用户动作：本地选图 → canvas 居中裁方重编码 → 上传）----------
 // 与聊天发图（compressImage）同一族：服务端只收 canvas 重编码的 JPEG——
 // EXIF（含 GPS）在浏览器里就剥掉了，尺寸/体积有界，圆形框裁出来刚好是脸。
-// 小星能开关图片模式（set_own_avatar 的 avatar_img），但换图只能是用户——
+// 小星能开关图片模式（set_own_avatar 的 photo 参数），但换图只能是用户——
 // 「给 LLM 的参数只收枚举和数值」的红线不破。
 function avatarFileToJpeg(file, done) {
   const rd = new FileReader();

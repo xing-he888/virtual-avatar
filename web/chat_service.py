@@ -87,6 +87,48 @@ def pad_emoji(p, a):
     return "🙂"
 
 
+# ---------------------------------------------------------------- 手绘头像消毒
+# set_own_avatar 的 svg 参数是 LLM 生成的源码，最终 innerHTML 进聊天页（同源
+# 环境，脚本一旦注入就能替用户调 /api/*）——入库前白名单式剥除：
+#   1. 可执行容器整块剥（script/foreignObject/iframe/embed/object/use——
+#      use 能外链拉远程 SVG，一并禁掉）
+#   2. on* 事件属性 / javascript: 协议 / 外部 http(s) 引用
+# 限长 6KB（一张手绘头像绰绰有余；塞不下就是塞多了）。画不出来/超限返回
+# 空串 = 前端回退 emoji 脸，诚实降级而不是报错打断对话。
+AVATAR_SVG_MAX = 6144
+
+# 两段式剥除：先整块（开标签到闭合标签，内容一起没），再兜底剥残标签
+# （只开了没闭的、自闭合的、孤儿闭合标签）。单段式用 /?> 兜底会被开标签
+# 自己的 > 抢先命中，只剥掉 <script> 留下正文——实测踩过。
+_SVG_BLOCK_RE = re.compile(
+    r"<\s*(script|foreignObject|iframe|embed|object|use)\b[^>]*>[\s\S]*?"
+    r"</\s*\1\s*>", re.I)
+_SVG_TAG_RE = re.compile(
+    r"</?\s*(script|foreignObject|iframe|embed|object|use)\b[^>]*?/?>", re.I)
+_SVG_EVENT_RE = re.compile(r"\son[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
+_SVG_JS_RE = re.compile(r"javascript\s*:", re.I)
+_SVG_EXTREF_RE = re.compile(
+    r"(href|xlink:href|src)\s*=\s*[\"'](?:https?:)?//[^\"']*[\"']", re.I)
+_SVG_CSSURL_RE = re.compile(r"url\(\s*[\"']?(?:https?:)?//[^)]*\)", re.I)
+
+
+def sanitize_avatar_svg(svg):
+    """LLM 手绘 SVG 头像入库前消毒：剥可执行容器/事件/外链，限长。
+    返回消毒后的源码；没画出 SVG 或超限返回 ""（前端回退 emoji 脸）。"""
+    svg = (svg or "").strip()
+    if not svg or len(svg.encode("utf-8")) > AVATAR_SVG_MAX:
+        return ""
+    if "<svg" not in svg.lower():
+        return ""
+    svg = _SVG_BLOCK_RE.sub("", svg)
+    svg = _SVG_TAG_RE.sub("", svg)
+    svg = _SVG_EVENT_RE.sub("", svg)
+    svg = _SVG_JS_RE.sub("", svg)
+    svg = _SVG_EXTREF_RE.sub("", svg)
+    svg = _SVG_CSSURL_RE.sub("url()", svg)
+    return svg if "<svg" in svg.lower() else ""
+
+
 def mood_snapshot(dh):
     st = dh.affect.state
     p, a, d = st.p, st.a, st.d
@@ -296,11 +338,14 @@ class ChatServer:
                                              "--accent": "#3E6FD9"}),
         "neon":      dict(name="蔷薇", vars={**_LIGHT, "--accent": "#D4527A"}),
     }
-    UI_DEFAULTS = dict(avatar_emoji="🙂", avatar_hue=220, background="deepspace",
-                       intensity=0.6, mood_glow=0.5, star_density=0.5,
+    UI_DEFAULTS = dict(avatar_emoji="🙂", avatar_svg="", background="deepspace",
+                       mood_glow=0.5, star_density=0.5,
                        avatar_img=0)   # 1=头像用 /avatar.jpg 图片（装图是用户
                                        # 动作；LLM 只能开关，不能指路径——
                                        # 与「只收枚举/数值」的安全红线一致）
+                                       # avatar_hue/intensity 已退役（2026-11-28）：
+                                       # 色相/辉光走 PAD 自动通道，intensity 的
+                                       # CSS 变量从来无人消费
 
     def ui_config(self):
         cfg = dict(self.UI_DEFAULTS)
@@ -318,7 +363,6 @@ class ChatServer:
                                      self.UI_BACKGROUNDS["deepspace"])
         out = dict(cfg)
         out["vars"] = dict(bg["vars"])
-        out["vars"]["--ui-intensity"] = float(cfg.get("intensity", 0.6))
         out["bg_name"] = bg["name"]
         return out
 
@@ -338,16 +382,14 @@ class ChatServer:
                 av = str(av).strip()
                 if av and len(av) <= 8:
                     cfg["avatar_emoji"] = av       # 单个 emoji/字符，防塞一整段话
-            if patch.get("avatar_hue") is not None:
-                try:
-                    cfg["avatar_hue"] = int(max(0, min(360, float(patch["avatar_hue"]))))
-                except (TypeError, ValueError):
-                    pass
+            sv = patch.get("avatar_svg")
+            if sv is not None:                     # LLM 手绘头像：消毒后入库
+                cfg["avatar_svg"] = sanitize_avatar_svg(str(sv))
             if patch.get("background") in self.UI_BACKGROUNDS:
                 cfg["background"] = patch["background"]
             if patch.get("avatar_img") is not None:
                 cfg["avatar_img"] = 1 if patch["avatar_img"] else 0   # 纯开关
-            for k in ("intensity", "mood_glow", "star_density"):
+            for k in ("mood_glow", "star_density"):
                 if patch.get(k) is not None:
                     try:
                         cfg[k] = float(max(0.0, min(1.0, float(patch[k]))))

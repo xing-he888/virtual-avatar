@@ -7,8 +7,9 @@
    · 变量契约与 /api/ui 绑定：背景预设是**完整 token 主题**（chat_service.
      UI_BACKGROUNDS 成套下发 --bg-a/--surface-top/--bubble-*/--panel*/
      --text/--dim/--line/--accent/--accent-ink/--mask-bg），前端 dumb-apply；
-     --ui-intensity/--avatar-hue 小星可自改；--mood-hue/--mood-glow 由 JS
-     随 PAD 效价/唤醒实时改写——情绪只走头像辉光与状态章，不再染色界面
+     --mood-hue/--mood-glow 由 JS 随 PAD 效价/唤醒实时改写——光球底色、描
+     边、辉光全跟情绪走（2026-11-28：--avatar-hue/--ui-intensity 退役，
+     手动调色没有活路，情绪才是这个界面的气候）
    · 结构对标 DeepSeek 网页版：AI 消息无气泡直接铺底、用户消息浅灰气泡、
      底部圆角输入壳、圆形发送键
    ============================================================ */
@@ -29,10 +30,8 @@
   --accent: #4D6BFE;
   --accent-ink: #FFFFFF;
   --mask-bg: rgba(15, 18, 25, 0.45);
-  --ui-intensity: 0.6;
-  --avatar-hue: 220;    /* 头像光球色相（小星可自改） */
-  --mood-hue: 45;       /* 由 JS 随效价改写（琥珀↔冷蓝），只管情绪呈现 */
-  --mood-glow: 0.25;    /* 由 JS 随唤醒改写 */
+  --mood-hue: 45;       /* 由 JS 随效价改写（琥珀↔冷蓝）：光球底色/描边/辉光全跟它 */
+  --mood-glow: 0.25;    /* 由 JS 随唤醒×增益改写 */
   --radius: 16px;
 }
 * { box-sizing: border-box; }
@@ -56,13 +55,14 @@ body {
 .avatar {
   width: 38px; height: 38px; border-radius: 50%; font-size: 20px; flex: none;
   display: flex; align-items: center; justify-content: center;
-  background: hsl(var(--avatar-hue) 70% 92%);
+  background: hsl(var(--mood-hue) 70% 92%);
   box-shadow:
-    0 0 0 1px hsl(var(--avatar-hue) 55% 60% / 0.55),
+    0 0 0 1px hsl(var(--mood-hue) 55% 60% / 0.55),
     0 0 calc(4px + 18px * var(--mood-glow))
       hsl(var(--mood-hue) 70% 55% / calc(0.18 + 0.4 * var(--mood-glow)));
   transition: box-shadow .6s;
 }
+.avatar svg { width: 100%; height: 100%; display: block; }  /* 手绘头像撑满圆框 */
 .who-text { min-width: 0; }
 .name { font-weight: 600; font-size: 15px; letter-spacing: 0.2px; }
 .state-chip {
@@ -72,7 +72,7 @@ body {
   white-space: nowrap;
 }
 .sub { font-size: 12px; color: var(--dim); }
-.tools { display: flex; align-items: center; gap: 4px; flex: none; }
+.tools { display: flex; align-items: center; gap: 4px; flex: none; position: relative; }
 .dial-box { position: relative; margin-right: 6px; }
 .dial-legend { display: flex; justify-content: space-between; font-size: 9px; color: var(--dim); }
 .gear {
@@ -85,6 +85,22 @@ body {
 .gear:hover { color: var(--text); background: var(--panel2); }
 .gear:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .gear svg { width: 18px; height: 18px; }
+
+/* 主题选择器（六预设全开——2026-11-28 裁决背景归用户，模型不再有背景工具） */
+.bg-menu {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 30;
+  display: flex; flex-direction: column; gap: 2px; padding: 6px;
+  min-width: 96px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+}
+.bg-menu[hidden] { display: none; }
+.bg-menu button {
+  background: transparent; border: 0; cursor: pointer; text-align: left;
+  color: var(--text); font-size: 13px; padding: 6px 10px; border-radius: 8px;
+}
+.bg-menu button:hover { background: var(--panel2); }
+.bg-menu button.on { color: var(--accent); font-weight: 600; }
 
 /* ---------- 消息（DeepSeek 式：AI 无气泡铺底，用户浅灰气泡） ---------- */
 .chat { flex: 1; overflow-y: auto; padding: 22px 18px; display: flex; flex-direction: column; gap: 18px; }

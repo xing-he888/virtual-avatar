@@ -36,22 +36,53 @@ ok(cfg["vars"]["--bg-a"] == "#FFFFFF" and cfg["vars"]["--accent"] == "#4D6BFE",
 ok(all(k in cfg["vars"] for k in ("--surface-top", "--bubble-user", "--text",
                                   "--dim", "--line", "--accent-ink", "--mask-bg")),
    "预设是完整主题（表面/气泡/文字/描边/遮罩成套）")
-ok(cfg["avatar_hue"] == 220, "出厂头像光球色相 = 中性蓝 220")
+# 2026-11-28 改版：avatar_hue/intensity 参数退役（氛围走 PAD 自动通道，
+# intensity 的 CSS 变量从来无人消费）；新增 avatar_svg（小星手绘头像）。
+ok(cfg["avatar_svg"] == "", "出厂无手绘头像（emoji 字符脸）")
 
 # ---------------------------------------------------------------- 2 白名单
 print("\n[2] 白名单校验：非法背景/超界数值被钳制或拒绝")
 app.set_ui({"background": "my-custom-css"})              # 非法预设
 ok(app.ui_config()["background"] == "deepspace", "非法预设名拒绝（LLM 注不进 CSS）")
-app.set_ui({"avatar_hue": 999, "intensity": 7, "mood_glow": -3})
+app.set_ui({"mood_glow": -3, "star_density": 2})
 c = app.ui_config()
-ok(c["avatar_hue"] == 360 and c["intensity"] == 1.0 and c["mood_glow"] == 0.0,
-   "数值钳制 0-1 / 0-360", str((c["avatar_hue"], c["intensity"], c["mood_glow"])))
+ok(c["mood_glow"] == 0.0 and c["star_density"] == 1.0,
+   "数值钳制 0-1", str((c["mood_glow"], c["star_density"])))
+ok("avatar_hue" not in c and "intensity" not in c,
+   "色相/intensity 退役：不再进默认配置（旧库脏值前端也不再读）", str(sorted(c)))
 app.set_ui({"avatar_emoji": "✨✨✨✨✨✨✨✨✨九个字"})
 ok(len(app.ui_config()["avatar_emoji"]) <= 8, "头像内容限长（防塞整段话）")
 app.set_ui({"avatar_img": 5})
 ok(app.ui_config()["avatar_img"] == 1, "avatar_img 收敛为开关（真值→1）")
 app.set_ui({"avatar_img": 0})
 ok(app.ui_config()["avatar_img"] == 0, "avatar_img 关→0（出厂默认 0=emoji）")
+
+# ---------------------------------------------------------------- 2.5 手绘头像
+print("\n[2.5] set_own_avatar 的 SVG：白名单消毒 / 限长 / 诚实降级")
+CLEAN = '<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#7c9cff"/></svg>'
+app.set_ui({"avatar_svg": CLEAN})
+ok(app.ui_config()["avatar_svg"] == CLEAN, "干净的 SVG 原样入库")
+app.set_ui({"avatar_svg": '<svg onload="alert(1)"><script>evil()</script>'
+                          '<circle r="5"/></svg>'})
+kept = app.ui_config()["avatar_svg"]
+ok("script" not in kept.lower() and "onload" not in kept.lower()
+   and "<circle" in kept, "script 块与 on* 事件剥除，形状保留", kept[:60])
+app.set_ui({"avatar_svg": '<svg><foreignObject><body>x</body></foreignObject>'
+                          '<rect width="4" height="4"/></svg>'})
+kept = app.ui_config()["avatar_svg"]
+ok("foreignObject" not in kept and "<rect" in kept, "foreignObject 整块剥除")
+app.set_ui({"avatar_svg": '<svg><a xlink:href="javascript:alert(1)">'
+                          '<text>x</text></a></svg>'})
+ok("javascript" not in app.ui_config()["avatar_svg"].lower(), "javascript: 协议剥除")
+app.set_ui({"avatar_svg": '<svg><image href="https://evil.example/x.png"/></svg>'})
+ok("https" not in app.ui_config()["avatar_svg"].lower(), "外链引用剥除（不发外联请求）")
+app.set_ui({"avatar_svg": "这不是一段 SVG，就是一段话"})
+ok(app.ui_config()["avatar_svg"] == "", "没画出 SVG → 空串（前端回退 emoji 脸）")
+app.set_ui({"avatar_svg": "<svg>" + "<circle/>" * 5000 + "</svg>"})
+ok(app.ui_config()["avatar_svg"] == "", "超限（>6KB）→ 空串，诚实降级不报错")
+app.set_ui({"avatar_svg": CLEAN, "avatar_emoji": "🌙"})
+c = app.ui_config()
+ok(c["avatar_svg"] == CLEAN and c["avatar_emoji"] == "🌙", "SVG 与 emoji 两通道并存")
 
 # ---------------------------------------------------------------- 3 真值持久
 print("\n[3] 真值入库：重启（新实例同库）读到同一个人")
@@ -65,15 +96,41 @@ ok("state" in dir(app) and app2.state()["ui"]["bg_name"] == "蔷薇",
 app2.shutdown()
 
 # ---------------------------------------------------------------- 4 工具表
-print("\n[4] LLM 工具表：三个 UI 工具已注册且 schema 收紧")
+print("\n[4] LLM 工具表：UI 工具两件套（背景工具退役），schema 收紧")
 names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS.fget(None)]
-for n in ("set_own_avatar", "set_chat_background", "set_presence"):
+for n in ("set_own_avatar", "set_presence"):
     ok(n in names, "工具已注册：%s" % n)
-bg_tool = next(t for t in ChatServer.VOICE_TOOLS.fget(None)
-               if t["function"]["name"] == "set_chat_background")
-ok(bg_tool["function"]["parameters"]["properties"]["preset"]["enum"]
-   == list(ChatServer.UI_BACKGROUNDS.keys()),
-   "preset 是枚举（LLM 只能选白名单，不能自由发挥）")
+ok("set_chat_background" not in names,
+   "背景工具已退役（背景归用户六预设弹层；氛围走 PAD 自动通道）")
+av_tool = next(t for t in ChatServer.VOICE_TOOLS.fget(None)
+               if t["function"]["name"] == "set_own_avatar")
+props = av_tool["function"]["parameters"]["properties"]
+ok("svg" in props and "emoji" in props and "photo" in props,
+   "头像工具三通道：svg（手画）/ emoji（字符脸）/ photo（开关用户照片）",
+   str(sorted(props)))
+ok("hue" not in props and "preset" not in props, "旧参数 hue/preset 已消失")
+# docstring 惯例锁定（2026-11-28 裁决：Google 风格——顶层行为描述 + Args: 段，
+# 参数说明的唯一来源是 docstring，人读源码和 LLM 读 schema 是同一份）
+for _t in ChatServer.VOICE_TOOLS.fget(None):
+    _f = _t["function"]
+    ok("Args:" not in _f["description"],
+       "%s 顶层描述不带参数段（拆进 properties，不重复占 token）" % _f["name"])
+    for _k, _p in _f["parameters"]["properties"].items():
+        ok(bool(_p.get("description")),
+           "%s.%s 参数说明来自 docstring Args:（Field 不再写说明）" % (_f["name"], _k))
+# run_tool 的参数名翻译层：模型 args（svg/emoji/photo）→ set_ui 白名单键
+# （avatar_svg/avatar_emoji/avatar_img）——旧版键名对不上，模型改了等于没改
+from web.tools import run_tool, ToolContext as _TC  # noqa: E402
+res = run_tool("set_own_avatar", {"emoji": "🌟", "photo": True}, _TC(set_ui=app.set_ui))
+ok(app.ui_config()["avatar_emoji"] == "🌟" and app.ui_config()["avatar_img"] == 1,
+   "模型参数经翻译层真正落到白名单（旧版假生效，这次是真的）", res[:60])
+ok("已生效" in res, "真生效才回「已生效」")
+res = run_tool("set_own_avatar", {"svg": "<svg><circle/></svg>" * 900},
+               _TC(set_ui=app.set_ui))
+ok("没画成" in res, "超限 SVG 诚实回话（不再假报已生效）", res[:60])
+ok(run_tool("set_chat_background", {"preset": "ink"}, _TC(set_ui=app.set_ui))
+   == "未知工具", "退役工具被调 → 诚实「未知工具」（模型能立刻知道该放弃）")
+app.set_ui({"avatar_img": 0, "avatar_svg": ""})   # 复位：别让 [4] 的开关泄进 [6]
 
 # ---------------------------------------------------------------- 5 对话内自动联想
 print("\n[5] recall_related：联想从按钮变成对话内自主行为")

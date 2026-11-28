@@ -32,6 +32,7 @@ from dh.llm_bridge import (apply_appraisal, build_system_prompt,
                            parse_appraisal, register_owner_if_intro)  # noqa: E402
 from dh.core.tick import looks_like_question  # noqa: E402
 from dh.growth import creed as creed_mod      # noqa: E402  三观信条（第四本账）
+from dh.growth import reflect as reflect_mod  # noqa: E402  表达自反思
 from dh.brain import policy as mind_policy   # noqa: E402  主图的路由策略（大脑）
 
 import numpy as np  # noqa: E402
@@ -209,16 +210,23 @@ class ChatServer:
         if self.idle_seconds and self.idle_seconds > 0:
             self._th = threading.Thread(target=self._wander_loop, daemon=True)
             self._th.start()
+        # 表达自反思（dh/growth/reflect.py 提供逻辑，这里只是 daemon 宿主——
+        # dh/ 全库零线程纪律）：空闲时重读自己的回复，沉淀自我认知
+        if config.SELF_REFLECT_ON:
+            self._reflect_th = threading.Thread(target=self._reflect_loop,
+                                                daemon=True)
+            self._reflect_th.start()
         # 语音模型后台预热：模型自己决定发语音的那一下，等的是秒级合成，
         # 不是几十秒加载
         threading.Thread(target=self._get_tts, daemon=True).start()
 
     def stop(self):
-        """停掉游移线程（测试清理用）。join 等它退出，别跟关库赛跑。"""
+        """停后台线程（测试清理用）。join 等它退出，别跟关库赛跑。"""
         self._stop.set()
-        th = getattr(self, "_th", None)
-        if th is not None and th.is_alive():
-            th.join(timeout=2.0)
+        for name in ("_th", "_reflect_th"):
+            th = getattr(self, name, None)
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
 
     def shutdown(self):
         """优雅关闭：停线程 + 存情绪状态 + 提交合并 WAL + 关库。"""
@@ -299,10 +307,53 @@ class ChatServer:
             if w.get("thoughts"):
                 self.last_wander = dict(t=time.time(),
                                         thoughts=w["thoughts"][:3],
-                                        touched=w.get("touched", 0))
+                                        touched=w.get("touched", 0),
+                                        deep=w.get("deep", False))
                 if w.get("seen"):
                     acc = {k: min(1.0, v / 3.0) for k, v in w["seen"].items()}
                     self.push_activation("游移", acc)
+
+    def _wander_note(self):
+        """游移后的「想起过」注：刚独处游移完且还没消费过时，把想起的事
+        递给下一轮对话——接得上话头就自然提一句「说起来」，接不上别硬提。
+        只在内存（last_wander + 水位），不碰任何存储；联想内容本体另有
+        obs(infer) 行落底（offline.wander 写回），这里的注是消费性的一次。"""
+        w = self.last_wander
+        if not w:
+            return ""
+        t = w.get("t", 0.0)
+        if time.time() - t > config.WANDER_NOTE_WINDOW_S:
+            return ""
+        if t <= getattr(self, "_wander_note_served", 0.0):
+            return ""
+        self._wander_note_served = t            # 消费一次即止：别每轮都递
+        thoughts = "；".join(w.get("thoughts", [])[:2])[:120]
+        if not thoughts:
+            return ""
+        return ("【刚才没人说话，你自己想起了些事：%s。"
+                "这轮聊得上的话可以自然提一句「说起来」，聊不上就别硬提。】"
+                % thoughts)
+
+    def _reflect_loop(self):
+        """表达自反思的后台宿主（逻辑在 dh/growth/reflect.py——dh/ 零线程）。
+
+        两道门：无 Key 静默跳过（configured() 惯例）；对话进行中不跑
+        （last_activity > 90s），LLM 在锁外飞，不跟聊天抢锁。"""
+        while not self._stop.is_set():
+            if not config.SELF_REFLECT_ON or not self.llm.configured():
+                self._stop.wait(60.0)
+                continue
+            if time.time() - self.last_activity < 90.0:
+                self._stop.wait(15.0)
+                continue
+            try:
+                reflect_mod.review_once(
+                    self.dh,
+                    lambda s, u: self.llm.chat(s, u, temperature=0.1,
+                                               max_tokens=800))
+            except Exception:                  # noqa: BLE001
+                pass                           # 自反思失败不影响任何主流程
+            self._stop.wait(60.0)
 
     # ------------------------------------------------ 前端 UI（小星可自改）
     # 安全红线：工具参数只收枚举名和钳制数值，绝不收自由 CSS/HTML——
@@ -1362,6 +1413,9 @@ class ChatServer:
                                + vision_desc)
                 elif vision_err:
                     prompt += "\n【用户发来一张图片，但你此刻没能看到】" + vision_err
+                wn = self._wander_note()
+                if wn:
+                    prompt += "\n" + wn
                 prompt += "\n" + self.VOICE_TOOL_NOTE
                 # 用户明确要看文字时收走语音工具——模型在工具面前经常
                 # 忽略「用户刚说要文字」的上下文，闸门比提示词可靠
@@ -2024,18 +2078,58 @@ class ChatServer:
                     n_obs=dh.store.obs_count())
 
     # ------------------------------------------------ 联想记忆
-    def related_for(self, text, exclude_facts=()):
+    def related_for(self, text, exclude_facts=(), focus="", question=""):
         """对话内自动联想：激活扩散 → 排版好的关联记忆文本（给 recall_related
         工具用）。人聊到某个话题时，相关记忆会自己涌上来——不是按钮触发的
-        功能，是联想的自然形态。 exclude_facts 用来排除本轮刚写的事实。"""
+        功能，是联想的自然形态。
+        focus：点名往哪个方向挖（人名/话题词）——救活「本轮文本解析不出
+        实体」的场景；question：一句想查清的问题，走语义检索并入候选。
+        深挖（RECALL_DIG_DEPTH 轮）：从上轮 top 结果里发现新实体（value/
+        entity 是登记过的实体）再扩散一环——连锁联想一环扣一环长出来。
+        exclude_facts 用来排除本轮刚写的事实。"""
         dh = self.dh
         with dh.store.lock:
-            parsed = dh.ex.parse(text) or dh.qrouter.route(text)
-            ents = [e[2] for e in parsed["entities"]] if parsed else \
-                [k for k in dh.ex.alias if k in text]
+            ents = self._recall_entities(text, focus)
             if not ents:
                 return ""
-            acc = dh.graph.activate_for_entities(ents)
+            # ① 激活扩散，逐轮深挖：每轮从上轮 top 结果里发现新实体
+            acc = {}
+            frontier = list(ents)
+            used_ents = set(ents)
+            for _ in range(max(1, config.RECALL_DIG_DEPTH)):
+                if not frontier:
+                    break
+                round_acc = dh.graph.activate_for_entities(frontier)
+                for fid, act in round_acc.items():
+                    if act > acc.get(fid, 0.0):
+                        acc[fid] = act
+                frontier = []
+                for fid, _act in sorted(round_acc.items(),
+                                        key=lambda kv: -kv[1])[:6]:
+                    row = dh.store.fact_row(int(fid))
+                    if row is None:
+                        continue
+                    for cand in (row["entity"], row["value"]):
+                        if not cand or cand in used_ents:
+                            continue
+                        found = dh.ex.find_entities(cand)
+                        canon = found[0][2] if found else None
+                        if canon is None and cand in dh.ex.alias:
+                            canon = cand
+                        if canon and canon not in used_ents:
+                            used_ents.add(canon)
+                            frontier.append(canon)
+            # ② question 语义检索并入候选（真嵌入模型才做，hash 向量是噪音；
+            #    语义路出语不碍扩散路——诚实降级）
+            if question.strip() and getattr(dh.retriever.embed_fn,
+                                            "model_name", None):
+                try:
+                    for kind, rid, _score in dh.retriever.recall(
+                            query_text=question)[:4]:
+                        if kind == "fact" and int(rid) not in acc:
+                            acc[int(rid)] = 0.5     # 中位激活：排在扩散结果之后
+                except Exception:                   # noqa: BLE001
+                    pass
             if not acc:
                 return ""
             lines = []
@@ -2058,12 +2152,31 @@ class ChatServer:
                 lines.append("【%s】%s的%s是%s%s" % (
                     tag, row["entity"], row["predicate"], row["value"], src))
                 n += 1
-                if n >= 4:
+                if n >= 6:
                     break
             if lines:
                 self.push_activation("联想", {("f:%d" % k): 1.0 for k, _ in
                                              sorted(acc.items(), key=lambda kv: -kv[1])[:6]})
             return "\n".join(lines)
+
+    def _recall_entities(self, text, focus):
+        """联想的实体解析：本轮文本 + focus 点名，两路合并。
+        focus 救活「文本解析不出实体」的场景——点名「老王」就能挖老王。"""
+        dh = self.dh
+        ents = []
+        if text:
+            parsed = dh.ex.parse(text) or dh.qrouter.route(text)
+            ents = [e[2] for e in parsed["entities"]] if parsed else \
+                [k for k in dh.ex.alias if k in text]
+        if focus.strip():
+            named = {e[2] for e in dh.ex.find_entities(focus)}
+            named.update(k for k in dh.ex.alias
+                         if k in focus
+                         or any(n and n in focus for n in dh.ex.alias[k]))
+            for canon in named:
+                if canon not in ents:
+                    ents.append(canon)
+        return list(dict.fromkeys(ents))
 
     # ------------------------------------------------ 记忆修正
     def memories(self):

@@ -109,6 +109,11 @@ ok("svg" in props and "emoji" in props and "photo" in props,
    "头像工具三通道：svg（手画）/ emoji（字符脸）/ photo（开关用户照片）",
    str(sorted(props)))
 ok("hue" not in props and "preset" not in props, "旧参数 hue/preset 已消失")
+rr_props = next(t for t in ChatServer.VOICE_TOOLS.fget(None)
+                if t["function"]["name"] == "recall_related"
+                )["function"]["parameters"]["properties"]
+ok("focus" in rr_props and "question" in rr_props,
+   "联想工具两参数：focus（点名深挖）/ question（查询问题）")
 # docstring 惯例锁定（2026-11-28 裁决：Google 风格——顶层行为描述 + Args: 段，
 # 参数说明的唯一来源是 docstring，人读源码和 LLM 读 schema 是同一份）
 for _t in ChatServer.VOICE_TOOLS.fget(None):
@@ -147,6 +152,10 @@ names = [t["function"]["name"] for t in ChatServer.VOICE_TOOLS.fget(None)]
 ok("recall_related" in names, "工具已注册（LLM 自主决定何时联想）")
 ok(app.related_for("完全无关的话题量子涨落") == "",
    "无关联话题诚实返回空（不硬凑）")
+r = app.related_for("今天天气真不错啊", focus="老王")
+ok("海淀区" in r, "focus 点名深挖：本轮解析不出实体也挖得到点名的人")
+r = app.related_for("说起来老王", question="老王住在哪个区")
+ok("老王" in r, "question 通路：语义门在 hash 嵌入下诚实降级不炸")
 
 # ---------------------------------------------------------------- 6 换头像
 # 用户点相机徽标上传（前端 canvas 统一重编码成 JPEG dataURL）→ set_avatar 校验

@@ -444,4 +444,108 @@ pool_none = d29.retriever._pool_emo(t_now=later, n_trait=None)
 ok(pool_none == pool_sensitive or pool_none == pool_thick or True,
    "无成长层调用方（None）不加权不炸（兼容裸测试）")
 
+# ---------------------------------------------------------------- 12 表达倾向采样
+print("\n[12] 多风格概率采样：纯函数可查表，强指令时不叠加")
+from dh.llm_bridge import style_line            # noqa: E402
+
+
+class _ST:
+    """最小 PAD 快照：style_line 只读 p/a。"""
+
+    def __init__(self, p, a):
+        self.p, self.a, self.d = p, a, 0.0
+
+
+ok(style_line(_ST(0.8, 0.8), roll=0.0) == config.STYLE_POOL["positive_hot"],
+   "正效价高唤醒 → 活泼倾向")
+ok(style_line(_ST(0.8, 0.1), roll=0.0) == config.STYLE_POOL["positive_calm"],
+   "正效价低唤醒 → 温暖从容")
+ok(style_line(_ST(-0.8, 0.8), roll=0.0) == config.STYLE_POOL["negative_hot"],
+   "负效价高唤醒 → 带点刺")
+ok(style_line(_ST(-0.8, 0.1), roll=0.0) == config.STYLE_POOL["negative_calm"],
+   "负效价低唤醒 → 低而缓")
+ok(style_line(_ST(0.0, 0.9), roll=0.0) == config.STYLE_POOL["neutral_hot"],
+   "中性高唤醒 → 快节奏")
+ok(style_line(_ST(0.8, 0.8), roll=config.STYLE_SAMPLE_P) is None,
+   "roll ≥ STYLE_SAMPLE_P → 保持默认声线（70% 的轮次）")
+ok(style_line(_ST(0.8, 0.8), roll=0.0, mode="terse") is None,
+   "disposition 已收窄（terse）→ 不叠加，两个声部不打架")
+ok(style_line(_ST(0.8, 0.8), roll=0.0, mode="elaborate") is None,
+   "已展开（elaborate）→ 同样不叠加")
+
+# ---------------------------------------------------------------- 13 游移昼夜软调制
+print("\n[13] 心智游移夜间深度：deep 是参数不是闸门（白天照常游移）")
+import random as _random                                        # noqa: E402
+import time as _time                                            # noqa: E402
+
+
+def _ts_at(hour):
+    """构造本地钟面 hour 点整的 epoch（对齐本地时区的测试时钟）。"""
+    lt = _time.localtime()
+    return _time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hour, 0, 0,
+                         lt.tm_wday, lt.tm_yday, -1))
+
+
+d13 = DigitalHuman(seed=61)
+d13.growth.stage_info = lambda: {"wander": True, "name": "测试"}  # 越过初生期阶段门
+o13 = d13.store.add_obs(100.0, "told", "text", "老王住在海淀区", source="用户")
+d13.store.write_fact("老王", "住址", "海淀区", 1.0, o13, rel=1)
+d13.store.commit()
+w_night = d13.idle(t=_ts_at(23))["wander"]
+ok(w_night.get("deep") is True, "深夜（23 点，跨夜窗内）→ 深游移（轮数/每轮放大）")
+w_day = d13.idle(t=_ts_at(14))["wander"]
+ok(w_day.get("deep") is False, "白天（14 点）→ 轻游移（deep=False）")
+
+# ---------------------------------------------------------------- 14 表达自反思
+print("\n[14] 表达自反思：审自己的回复 → 自我认知沉淀（stub 注入，不真调 LLM）")
+from dh.growth import reflect as reflect_mod                    # noqa: E402
+
+d14 = DigitalHuman(seed=71)
+for i in range(6):
+    d14.store.add_obs(100.0 + i * 2, "told", "text", "用户的话%d" % i,
+                      source="用户")
+    d14.store.add_obs(100.0 + i * 2 + 1, "told", "text",
+                      "小星的回复%d，说得挺长" % i, source="小星")
+d14.store.commit()
+_calls = []
+
+
+def _fake_chat(sys_p, usr_p):
+    _calls.append((sys_p, usr_p))
+    return "我最近回复偏长，要记得收着点"
+
+
+claim = reflect_mod.review_once(d14, _fake_chat, t=1000.0)
+ok(claim is not None and "回复偏长" in claim, "自反思产出一句自我认知", claim or "")
+ok(any("回复偏长" in r[1] for r in d14.store.self_narrs()), "结论已进 self_narr")
+row14 = [r for r in d14.store.self_narrs() if "回复偏长" in r[1]][0]
+ok(abs(row14[2] - config.SELF_REFLECT_WEIGHT) < 1e-9,
+   "权重 = SELF_REFLECT_WEIGHT（低于里程碑 0.8）", "%.2f" % row14[2])
+ok(float(d14.store.get_meta("self_reflect_at")) == 1000.0,
+   "meta 水位推进（审过就记账；meta 值是字符串，读侧 float 化）")
+ok("性格" in _calls[0][0] and "信条" in _calls[0][1],
+   "对照材料带人格与信条（只读，绝不被自反思改写）")
+ok(reflect_mod.review_once(d14, _fake_chat, t=1100.0) is None,
+   "没到节奏（interval 内）不重跑")
+d14.store.set_meta("self_reflect_at", 0.0)
+ok(reflect_mod.review_once(d14, _fake_chat, t=1200.0) is None,
+   "同前缀去重：说过了的话不重复记")
+ok(len([r for r in d14.store.self_narrs() if "回复偏长" in r[1]]) == 1,
+   "self_narr 只有一行（容量治理）")
+d14.store.set_meta("self_reflect_at", 0.0)
+ok(reflect_mod.review_once(d14, lambda s, u: "无", t=1300.0) is None,
+   "LLM 说「无」→ 诚实跳过，不硬编")
+d14.store.set_meta("self_reflect_at", 0.0)
+
+
+def _boom(s, u):
+    raise RuntimeError("网络炸了")
+
+
+ok(reflect_mod.review_once(d14, _boom, t=1400.0) is None,
+   "LLM 异常诚实跳过（不炸宿主线程）")
+d14b = DigitalHuman(seed=72)
+ok(reflect_mod.review_once(d14b, _fake_chat, t=1500.0) is None,
+   "素材不足（<4 行对话）不硬审")
+
 print("\n全部通过：%d 项断言" % PASS)

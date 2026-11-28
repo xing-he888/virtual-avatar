@@ -38,6 +38,22 @@ def hour_of(ts=None):
     return lt.tm_hour + lt.tm_min / 60.0 + lt.tm_sec / 3600.0
 
 
+def in_window(hour, start, end):
+    """钟面小时是否落在 [start, end) 窗内，支持跨夜（如 "23:00"-"10:00"）。
+
+    参数收 "HH:MM" 字符串或数值小时。跨夜窗的语义：h >= start 或 h < end。"""
+    def to_h(x):
+        if isinstance(x, (int, float)):
+            return float(x)
+        hh, mm = str(x).split(":")
+        return int(hh) + int(mm) / 60.0
+
+    s, e, h = to_h(start), to_h(end), float(hour)
+    if s <= e:
+        return s <= h < e
+    return h >= s or h < e
+
+
 def offset(hour, amp=None, peak=None):
     """24h 周期余弦偏移，PAD 三维。hour: 钟面小时（浮点，可向量）。"""
     amp = config.EMO_DIURNAL_AMP if amp is None else np.asarray(amp)

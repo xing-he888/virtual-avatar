@@ -12,6 +12,7 @@
 没有网络 / 没有 API key 时整个系统照常工作（demo 与测试都不经过这里）。
 """
 import json
+import random
 import re
 import threading
 import time
@@ -75,6 +76,8 @@ def tone_block(dh):
     每一条都是祈使句（「别超过十个字」「先说『我记得』」），直接进 LLM 的
     指令区。之前只有「有点低落/心情不错」这类描述，模型可以读完照旧说三
     段话——描述不构成约束。
+    末尾按概率叠加一句「表达倾向」（style_line，麦麦式不可预测感）——
+    是倾向不是指令，与【此刻的分寸】分层。
     """
     from .limbic.persona import Persona
     from .limbic.disposition import disposition
@@ -94,7 +97,33 @@ def tone_block(dh):
                tone_mod.TONE_LABEL[name],
                tone_mod.describe_for_prompt(st)))
     behavior = disp.prompt_line()
-    return head + ("\n" + behavior if behavior else "")
+    out = head + ("\n" + behavior if behavior else "")
+    line = style_line(st, mode=disp.mode)
+    if line:
+        out += "\n【这轮的表达倾向】%s（不照做也行，自然优先）。" % line
+    return out
+
+
+def style_line(st, roll=None, mode=None):
+    """多风格概率采样：按 PAD 象限随机挑一句「表达倾向」。
+
+    roll ∈ [0,1) 外置成参数——纯函数可查表测试；tone_block 传
+    random.random()。roll >= STYLE_SAMPLE_P 返回 None（保持默认声线）。
+    mode 传 disposition.mode：terse/elaborate 已是强指令，不再叠加。
+    """
+    if mode in ("terse", "elaborate"):
+        return None
+    if roll is None:
+        roll = random.random()
+    if roll >= config.STYLE_SAMPLE_P:
+        return None
+    if st.p > 0.3:
+        key = "positive_hot" if st.a > 0.3 else "positive_calm"
+    elif st.p < -0.3:
+        key = "negative_hot" if st.a > 0.3 else "negative_calm"
+    else:
+        key = "neutral_hot" if st.a > 0.5 else "neutral_calm"
+    return config.STYLE_POOL.get(key)
 
 
 def recent_dialogue_block(dh, question=None, k=10, width=60):

@@ -63,6 +63,7 @@ body {
   transition: box-shadow .6s;
 }
 .avatar svg { width: 100%; height: 100%; display: block; }  /* 手绘头像撑满圆框 */
+.msg .bubble + .bubble { margin-top: 8px; }  /* 分段连发：同一行的相邻泡留一口气 */
 .who-text { min-width: 0; }
 .name { font-weight: 600; font-size: 15px; letter-spacing: 0.2px; }
 .state-chip {

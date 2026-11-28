@@ -79,8 +79,16 @@ def set_own_avatar(
 
 
 @tool
-def recall_related() -> str:
-    """顺着当前话题做激活扩散，把相关的记忆捞出来（带来源）。聊天中话题碰到了记忆里的人/事、想自然地接一句「说起来…」、或需要背景关联时调用；返回的关联记忆自己编织进回答，措辞按来源分级。不是每句都要调——只在真的联想到时用。无参数——话题就是当前这轮用户的话。"""
+def recall_related(
+    focus: str = "",
+    question: str = "",
+) -> str:
+    """顺着当前话题做激活扩散，把相关的记忆捞出来（带来源）。聊天中话题碰到了记忆里的人/事、想自然地接一句「说起来…」、或想顺着某个话头往深挖一层时调用；返回的关联记忆自己编织进回答，措辞按来源分级。别每句都调——捞到的确实接得上话头才调。
+
+    Args:
+        focus: 想往哪个方向深挖：一个名字或话题词（如「老王」「去年那次搬家」）。不填就顺着本轮用户的话联想
+        question: 一句你想查清的问题（如「他的生日是什么时候」）。给了会按问题做语义检索，联想更准；不填只做话题扩散
+    """
     return ""   # 执行由 ctx.related_for 注入
 
 
@@ -240,7 +248,11 @@ def run_tool(name, args, ctx, user_text=""):
                            "text_visible": bool(args.get("text_visible"))},
                           ensure_ascii=False)
     if name == recall_related.name:
-        res = (ctx.related_for or (lambda _t: ""))(user_text)
+        if ctx.related_for is None:
+            return "这个话题暂时没有联想出相关记忆"
+        res = ctx.related_for(user_text,
+                              focus=str(args.get("focus") or ""),
+                              question=str(args.get("question") or ""))
         return res or "这个话题暂时没有联想出相关记忆"
     if name == take_a_look.name:
         return (ctx.look_camera or (lambda _q: "眼睛这会儿用不了"))(
@@ -304,9 +316,10 @@ TOOL_NOTE = (
     " set_own_avatar——改完记得自然提一句，别默默改。\n"
     "【联想工具】大部分时候联想会自己涌上来（提示词里【这让我又想起来】"
     "那段就是自动送的）。recall_related 是你**主动往深捞一层**的动作："
-    "聊到记忆里的人/事但上下文没送全、或你想顺着某个话头再挖一环时调用，"
-    "返回的关联记忆（带来源）自己编织进回答，措辞按来源分级。"
-    "别每句都调——捞到的确实接得上话头才调。\n"
+    "focus 点名往哪个方向挖（人名/话题词），question 给一句想查清的问题"
+    "（联想会更准）。聊到记忆里的人/事但上下文没送全、或想顺着话头"
+    "再挖一环时调用，返回的关联记忆（带来源）自己编织进回答，措辞按"
+    "来源分级。别每句都调——捞到的确实接得上话头才调。\n"
     "【眼睛】take_a_look 让你真的看一眼用户和他周围（摄像头拍一帧）："
     "用户让你看、或你想主动确认此刻的画面时调用，看完基于画面说话。"
     "帧不落盘，你看过的内容会作为亲眼经历记进记忆——所以看完别描述你"

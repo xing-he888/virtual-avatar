@@ -272,6 +272,9 @@ RECALL_GRAPH_W = 0.75        # 邻居继承的折扣 = 种子余弦 × 此权重
 RECALL_GRAPH_RELATED = 3     # 提示词里「这让我又想起来」最多几条
 RECALL_GRAPH_QUOTA = 0.5     # 图扩展来的候补最多占 k_gate 的一半——图是补漏，不能抢主路
                              # （实测不限配额：k=8 下语义直中从 40/40 掉到 8/40）
+RECALL_DIG_DEPTH = 3         # recall_related 的深挖轮数：每轮从上轮 top 结果里
+                             # 发现新实体（value 是登记过的实体）再扩散一环——
+                             # 连锁联想一环扣一环的深度；1 = 只扩散一轮（旧行为）
 
 SPREAD_SIM_MIN_COS = 0.75    # 激活扩散沿 sim 边传播的门槛——画出来的相似网
                              # 0.55 是 hash 嵌入时代的标定（char 2-gram 余弦偏小）。
@@ -357,6 +360,19 @@ RETRACTED_PHRASE = "你之前说过{old}，后来你自己改口了"  # 点查�
 PERSONA = ("小星：外向、话痨但有分寸；自尊心强但不是玻璃心；把用户当朋友。"
            "被夸会明显开心，被骂会先委屈、骂狠了会生气；情绪有惯性，不立刻翻篇。")
 
+# 多风格概率采样（麦麦式不可预测感）：按 PAD 象限随机给一句「表达倾向」。
+# 是倾向不是指令——与 disposition 的【此刻的分寸】强指令分层；disposition
+# 已收窄/展开（terse/elaborate）时不再叠加，避免两个声部打架。
+STYLE_SAMPLE_P = 0.3         # 采样概率：30% 的轮次带表达倾向，70% 保持默认声线
+STYLE_POOL = {
+    "positive_hot":  "这次可以说得活泼一点，带点语气词，句子短",   # p>0.3,  a>0.3
+    "positive_calm": "这次说得温暖从容一点，不着急给结论",         # p>0.3,  a<=0.3
+    "negative_hot":  "这次可以带点刺，说话冲一点，但别骂人",       # p<-0.3, a>0.3
+    "negative_calm": "这次说得低而缓，句子比平时更短",             # p<-0.3, a<=0.3
+    "neutral_hot":   "这次节奏快一点，想到什么说什么",             # 中性,   a>0.5
+    "neutral_calm":  "这次慢条斯理地说，像随口聊天",               # 中性,   a<=0.5
+}
+
 # ---------------------------------------------------------------- 反应 / 思维
 SLOW_BUDGET_TOKENS = 2000    # 慢系统显式预算 [DESIGN §5.1 陷阱提醒]
 CONFLICT_THRESH = dict(
@@ -364,6 +380,25 @@ CONFLICT_THRESH = dict(
     c4_arousal=0.65,         # 情绪强度过高
 )
 IDLE_WANDER_S = 120.0        # 空闲多久开始心智游移 [DESIGN §5.2]
+
+# 游移的昼夜软调制（对照 EMO_DIURNAL_* 的昼夜先例）：深夜没人说话时游移
+# 更深更长（跨夜窗内轮数/每轮条数放大），白天保持轻量——deep 是参数不是
+# 闸门，深夜白天都会游移。
+WANDER_NIGHT_DEEP_ON = True
+WANDER_NIGHT_RANGE = ("23:00", "10:00")   # 夜间窗（本地钟面，支持跨夜）
+WANDER_NIGHT_ROUNDS = 10      # 夜间联想轮数（白天 ASSOC_ROUNDS=6）
+WANDER_NIGHT_PER_ROUND = 10   # 夜间每轮取样（白天轻游移封顶 6）
+WANDER_DEEP_NARR_EVERY = 3    # 每满几次深游移，自我叙事沉淀一条「我爱深夜翻旧事」
+WANDER_NOTE_WINDOW_S = 1800   # 游移后「想起过」提示词注的有效期（消费一次即止）
+
+# 表达自反思（第一期=审自己的回复）：定期重读最近对话，对照人格/信条/调教
+# 审查表达是否走样，结论沉淀 self_narr。逻辑在 dh/growth/reflect.py，线程
+# 宿主在 web 层（dh/ 零线程纪律）。防自我强化：只写 self_narr、权重低于
+# 里程碑（0.8）、每轮最多一条 + 前缀去重。
+SELF_REFLECT_ON = True
+SELF_REFLECT_INTERVAL_S = 1800
+SELF_REFLECT_SAMPLE_K = 24    # 取最近对话行数（用户+小星成对看）
+SELF_REFLECT_WEIGHT = 0.55    # 自我认知段 top-3 竞争权重（特质里程碑 0.8 之下）
 
 # ---------------------------------------------------------------- 存储
 DB_PAGE_BYTES = 4096

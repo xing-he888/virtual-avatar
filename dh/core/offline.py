@@ -16,6 +16,7 @@
     不能当事实陈述 [DESIGN §6 第一层]）。
 """
 from .. import config
+from ..limbic import rhythm
 from ..limbic.persona import Persona
 
 
@@ -72,16 +73,28 @@ class Offline:
     def wander(self, t, rng, rounds=None, per_round=None, say_seed=None):
         """空闲触发。种子 = 最近进工作记忆的事 + 当前心情。
 
-        返回 dict(thoughts=[联想出的话], rel=3)。写回 obs(kind='infer', rel=3)。
-        初生期不游移（孩子先学会记眼前，长大才会走神——成长层的阶段门）。
+        昼夜软调制：深夜（WANDER_NIGHT_RANGE 跨夜窗）游移更深更长——
+        没人说话的夜里更爱翻旧事；白天保持轻量。不锁时段（deep 是参数
+        不是闸门，深夜白天都会游移）。
+        返回 dict(thoughts=[联想出的话], deep=是否夜间深游移)。
+        写回 obs(kind='infer', rel=3)。初生期不游移（孩子先学会记眼前，
+        长大才会走神——成长层的阶段门）。
         """
         g = getattr(self.dh, "growth", None)
         if g is not None and not g.stage_info().get("wander", True):
-            return dict(thoughts=[], touched=0, repeat_rate=0.0, seen={})
-        from ..limbic.emotion import PAD
-        rounds = config.ASSOC_ROUNDS if rounds is None else rounds
-        per_round = min(config.ASSOC_PER_ROUND if per_round is None else per_round,
-                        6)     # 游移是轻量的，不像主动回忆开满 20 条
+            return dict(thoughts=[], touched=0, repeat_rate=0.0, seen={},
+                        deep=False)
+        deep = (config.WANDER_NIGHT_DEEP_ON
+                and rhythm.in_window(rhythm.hour_of(t),
+                                     *config.WANDER_NIGHT_RANGE))
+        if deep and rounds is None and per_round is None:
+            rounds, per_round = (config.WANDER_NIGHT_ROUNDS,
+                                 config.WANDER_NIGHT_PER_ROUND)
+        else:
+            rounds = config.ASSOC_ROUNDS if rounds is None else rounds
+            per_round = min(config.ASSOC_PER_ROUND
+                            if per_round is None else per_round,
+                            6)     # 游移是轻量的，不像主动回忆开满 20 条
         dh = self.dh
         seeds = {}
         for it in dh.wm.items[-3:]:
@@ -91,7 +104,7 @@ class Offline:
         if not seeds:
             seeds = {fid: 1.0 for fid in self._wander_seed_facts()}
         if not seeds:
-            return dict(thoughts=[])
+            return dict(thoughts=[], deep=deep)
         res = dh.graph.associate(seeds, rng, rounds=rounds, per_round=per_round)
         thoughts = []
         for picks in res["picks"]:
@@ -108,5 +121,19 @@ class Offline:
             # 写回：L3 联想，kind=infer；只能以「让我想起」的口吻说，不当事实
             dh.store.add_obs(t, "infer", "mind", "｜".join(thoughts[:2]),
                              source="mind", rel=3, seg_bnd=0.0)
+            if deep:
+                self._deep_wander_narr(t)
         return dict(thoughts=thoughts, touched=res["touched"],
-                    repeat_rate=res["repeat_rate"], seen=res.get("seen", {}))
+                    repeat_rate=res["repeat_rate"], seen=res.get("seen", {}),
+                    deep=deep)
+
+    def _deep_wander_narr(self, t):
+        """深夜深游移的沉淀：每满 WANDER_DEEP_NARR_EVERY 次，往自我叙事记
+        一条「我爱深夜翻旧事」。只记自我认知 flavored 的话——联想内容本身
+        走 obs(infer) 落底，不塞进自我认知段（提示词 top-3 位宝贵）。"""
+        n = int(self.dh.store.get_meta("wander_deep_n") or 0) + 1
+        self.dh.store.set_meta("wander_deep_n", n)
+        claim = "深夜安静时我会自己翻旧事想"
+        if n % config.WANDER_DEEP_NARR_EVERY == 0 and not any(
+                claim[:12] == r[1][:12] for r in self.dh.store.self_narrs()):
+            self.dh.store.add_self_narr(claim, 0.55, t)

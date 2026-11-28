@@ -116,6 +116,136 @@ function repaintAvatars() {
   });
 }
 
+// ---------- 回复分段与错字 ----------
+// 显示层样式：一条回复按确定性规则拆成 1-3 条短气泡（微信式连发）、
+// 小概率打错字。两条纪律：
+//   ① styleSegments 是 (text, oid) 的确定性纯函数——同一条消息在活渲染、
+//      刷新还原、对账回填三路逐字一致（活路径拿 reply_oid，历史行拿 oid）；
+//   ② 记忆账本（told payload）永远是干净原文，obs 又是 append-only——
+//      所以样式只活在前端，绝不进库（错字不污染 FTS/记忆）。
+function hashSeed(s) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function mulberry32(a) {                    // 确定性 PRNG：种子同则序列同
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// 账本话豁免：改口确认/信条教学/撤回回复这类严肃流程的话不错字、不拆泡。
+// 标记词来自 chat_service 各功能分支的固定模板——同一文本恒同判定。
+const LEDGER_RE = /记进心里|记下了|郑重|教过我|收回|改口|掂量|信条/;
+
+// 轻量负向词表：说丧气话时手指更抖（错字率 ×1.8）。确定性信号——
+// 说话那一刻的 PAD 刷新后拿不回来，文本情绪色才是三路一致的调制输入；
+// 活 PAD 继续管打字速度与泡间停顿（过程不留痕，不需要一致）。
+const NEG_WORDS = ["难过", "烦", "累", "委屈", "对不起", "生气", "讨厌",
+                   "心疼", "害怕", "担心", "失落", "沮丧", "焦虑", "辛苦",
+                   "无聊", "抱歉", "遗憾", "低落", "不安", "哭"];
+
+// 功能词近音/近形替换表：只换不携带事实语义的词
+const TYPO_MAP = [["的", "得"], ["的", "地"], ["得", "的"], ["在", "再"],
+                  ["再", "在"], ["那", "哪"], ["了", "啦"], ["么", "嘛"]];
+const TYPO_PUNCT = "。！？…；，、 \n";
+
+function splitSentences(text) {
+  const parts = [];
+  let cur = "";
+  for (const ch of text) {
+    cur += ch;
+    if (TYPO_PUNCT.includes(ch)) { parts.push(cur); cur = ""; }
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts.filter((s) => s.trim());
+}
+
+function splitReply(text, oid) {
+  const t = text.trim();
+  if (t.length < 40) return [t];
+  const sents = splitSentences(t);
+  if (sents.length < 2) return [t];
+  // 拆 2 还是 3 段：oid 哈希定——同一条消息永远同拆法
+  let n = (hashSeed(String(oid)) & 1) === 1 ? 3 : 2;
+  if (sents.length < n) n = sents.length;
+  // 枚举切点组合，取「最长段-最短段」字数差最小的方案（句数少，枚举便宜）
+  let best = null;
+  const tryCuts = (cuts) => {
+    const lens = [];
+    let start = 0;
+    for (const c of cuts) {
+      lens.push(sents.slice(start, c).join("").length);
+      start = c;
+    }
+    lens.push(sents.slice(start).join("").length);
+    const score = Math.max(...lens) - Math.min(...lens);
+    if (!best || score < best.score) best = { cuts, score };
+  };
+  if (n === 2) {
+    for (let i = 1; i < sents.length; i++) tryCuts([i]);
+  } else {
+    for (let i = 1; i < sents.length - 1; i++)
+      for (let j = i + 1; j < sents.length; j++) tryCuts([i, j]);
+  }
+  const segs = [];
+  let start = 0;
+  for (const c of best.cuts) { segs.push(sents.slice(start, c).join("")); start = c; }
+  segs.push(sents.slice(start).join(""));
+  return segs;
+}
+
+function applyTypos(text, oid, idx) {
+  if (text.length < 8) return text;                  // 太短不折腾
+  const rate = 0.01 * (NEG_WORDS.some((w) => text.includes(w)) ? 1.8 : 1);
+  const rnd = mulberry32(hashSeed(String(oid) + "#" + idx));
+  const spots = [];
+  for (let i = 1; i < text.length; i++) {            // 句首字与标点不动
+    const ch = text[i];
+    if (TYPO_PUNCT.includes(ch)) continue;
+    if (TYPO_MAP.some(([a]) => a === ch)) spots.push(i);
+  }
+  if (!spots.length || rnd() > text.length * rate) return text;
+  const pos = spots[Math.floor(rnd() * spots.length)];
+  const alts = TYPO_MAP.filter(([a]) => a === text[pos]).map(([, b]) => b);
+  return text.slice(0, pos) + alts[Math.floor(rnd() * alts.length)] + text.slice(pos + 1);
+}
+
+// 总入口：文本 → 分段 → 逐段错字。三路渲染统一从这里取显示文本。
+function styleSegments(text, oid) {
+  const t = (text || "").trim();
+  if (!t) return [t];
+  if (LEDGER_RE.test(t)) return [t];
+  return splitReply(t, oid).map((s, i) => applyTypos(s, oid, i));
+}
+
+// 静态渲染（刷新还原/对账回填）：一条 rec 拆成同行多泡
+function addXiaoxingBubbles(text, extra) {
+  const oid = (extra && (extra.reply_oid || extra.oid)) || "";
+  const segs = styleSegments(text, oid);
+  const b0 = addBubble("xiaoxing", segs[0], extra);
+  for (let i = 1; i < segs.length; i++) appendSegment(b0, segs[i]);
+  return b0;
+}
+
+// 同一条消息的第 2..n 段：素泡插在 meta 徽章之前（徽章始终垫底）
+function appendSegment(b0, text) {
+  const col = b0.parentElement;
+  const meta = col ? col.querySelector(".meta") : null;
+  const b = document.createElement("div");
+  b.className = "bubble";
+  b.textContent = text;
+  if (meta) col.insertBefore(b, meta); else col.appendChild(b);
+  return b;
+}
+
 // ---------- 消息 ----------
 function addBubble(role, text, extra) {
   const row = document.createElement("div");
@@ -303,12 +433,27 @@ async function send() {
       applyMood(data.mood);
     } else {
       th.row.remove();
-      const b = addBubble("xiaoxing", "", data);
+      // 分段连发：一条回复按 oid 确定性拆 1-3 泡，顺序逐字打出（微信式）。
+      // 第一泡带徽章，第 2..n 段是同列素泡；打字链经 done 回调串行，
+      // 全局 typingTimer 只做调度不互踩。
+      const oid = data.reply_oid || "";
+      const segs = styleSegments(data.text || data.reply || "", oid);
+      const bubbles = [addBubble("xiaoxing", "", data)];
+      for (let i = 1; i < segs.length; i++) {
+        bubbles.push(appendSegment(bubbles[0], segs[i]));
+      }
       // 回复延迟里带一点"想想"的停顿：唤醒低时更从容（克制的表达）
       const preDelay = 220 + 260 * Math.max(0, 1 - Math.abs(data.mood.a));
-      setTimeout(() => typeOut(b, data.text || data.reply, data.mood.rate, () => {
-        input.focus();
-      }), preDelay);
+      let bi = 0;
+      const step = () => {
+        typeOut(bubbles[bi], segs[bi], data.mood.rate, () => {
+          bi += 1;
+          if (bi >= bubbles.length) { input.focus(); return; }
+          // 泡间停顿同样随唤醒：低唤醒的连发更慢更从容
+          setTimeout(step, 300 + 400 * Math.max(0, 1 - Math.abs(data.mood.a)));
+        });
+      };
+      setTimeout(step, preDelay);
       applyMood(data.mood);
     }
   } catch (e) {
@@ -1397,7 +1542,7 @@ async function backfillTold() {
         addBubble("user", rec.text || "（一张图）", { image: "/img/" + rec.image });
       } else if (rec.role === "user") addBubble("user", rec.text);
       else if (rec.channel === "voice") addVoiceBubble(rec.seconds || 0, null, rec.text, rec.voice_id);
-      else addBubble("xiaoxing", rec.text, rec);
+      else addXiaoxingBubbles(rec.text, rec);
       if (rec.role === "xiaoxing") gotXiaoxing = true;
       trackTold(rec.oid);
     }
@@ -1424,7 +1569,7 @@ async function restoreHistory() {
         addBubble("user", rec.text || "（一张图）", { image: "/img/" + rec.image });
       } else if (rec.role === "user") addBubble("user", rec.text);
       else if (rec.channel === "voice") addVoiceBubble(rec.seconds || 0, null, rec.text, rec.voice_id);
-      else addBubble("xiaoxing", rec.text, rec);
+      else addXiaoxingBubbles(rec.text, rec);
     }
   } catch (e) { /* 服务没起，忽略 */ }
 }

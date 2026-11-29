@@ -256,7 +256,7 @@ body {
 .hero.on { opacity: 1; transform: none; }
 .hero-inner {
   width: min(600px, 94vw);
-  display: flex; flex-direction: column; gap: 20px;
+  display: flex; flex-direction: column; gap: 32px;
   pointer-events: auto;
 }
 .hero-date { font-size: var(--fs-note, 13px); color: var(--dim, #6E6E73); }
@@ -275,7 +275,7 @@ body {
   margin: 0; font-size: 28px; font-weight: 700; line-height: 1.25;
   letter-spacing: -0.02em; color: var(--text, #1D1D1F);
 }
-.hero-sub { margin: 4px 0 0; font-size: var(--fs-body, 15px); color: var(--dim, #6E6E73); }
+.hero-sub { margin: 6px 0 0; font-size: var(--fs-body, 15px); color: var(--dim, #6E6E73); }
 .hero-stats {
   display: flex; gap: 10px;
   padding: 10px; border-radius: var(--r-panel, 20px);

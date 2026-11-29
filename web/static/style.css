@@ -405,8 +405,8 @@ body {
 .detail-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .detail-toggle svg { width: 18px; height: 18px;
   transition: transform 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)); }
-/* 面板展开时箭头向外（收起方向）；收起时向内（拉出方向） */
-#detailPanel:not(.closed) ~ .detail-toggle svg { transform: rotate(180deg); }
+/* 面板收起时箭头朝左（拉出方向）；展开时朝右（收起方向） */
+#detailPanel.closed ~ .detail-toggle svg { transform: rotate(180deg); }
 
 /* ---------- 弹窗（设置 / 记忆 / 成长）—— 内容层：偏实底 + sheet 动画 ---------- */
 /* iOS sheet 语义：mask 恒在 DOM，opacity+pointer-events 控显隐，.open 进

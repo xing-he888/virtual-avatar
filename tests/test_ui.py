@@ -517,6 +517,14 @@ ok('$("chipMem").addEventListener("click", () => openMemories());' in _js,
 # 非空态逐像素不变：dt 标签只在 body.hero-on 展开，hero 走 token+字面回退
 ok("body.hero-on .dt-label" in _css and "body.hero-on .detail-toggle" in _css,
    "此刻胶囊标签只在空态展开（有对话后按钮与旧版一致）")
+# grabber 三档循环（深测 2026-11-29 抓的 bug 防回归）：默认档无类名，
+# findIndex 给 -1 时 (−1+1)%3=0 永远指回默认档——从默认档点不出任何反应。
+# 修复后必须显式把无类归位到档 0
+ok("modal.classList.contains(\"detent-half\") ? 2" in _js
+   and "findIndex" not in "".join(
+       ln for ln in _js.splitlines()
+       if "grabber" in ln or "DETENTS" in ln or "detent" in ln),
+   "grabber 三档循环：无类=默认档归位 0（深测 bug 防回归）")
 ok("var(--mood-hue, 45)" in _css and "var(--r-panel, 20px)" in _css,
    "hero 样式 token 带字面回退（7d18172 纪律）")
 # 服务端字段：今天的经历增量 + 上次话题

@@ -1013,8 +1013,11 @@ for (const id of ["memMask", "cardMask"]) {
   g.className = "grabber";
   g.title = "点一下切换高度（默认 / 全高 / 紧凑）";
   g.addEventListener("click", () => {
-    const cur = DETENTS.findIndex((c) => c && modal.classList.contains(c));
-    const next = DETENTS[(cur + 1) % DETENTS.length];
+    // 无类 = 默认档（findIndex 会给 -1，必须归位到 0——否则 (−1+1)%3=0
+    // 永远指回默认档，从默认档永远出不去；深测 2026-11-29 实测抓到）
+    const at = modal.classList.contains("detent-half") ? 2
+             : modal.classList.contains("detent-tall") ? 1 : 0;
+    const next = DETENTS[(at + 1) % DETENTS.length];
     modal.classList.remove(...DETENTS.filter(Boolean));
     if (next) modal.classList.add(next);
   });

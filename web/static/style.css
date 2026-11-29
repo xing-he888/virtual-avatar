@@ -110,7 +110,7 @@ body {
 .side-head {
   /* 头像钉死（用户裁决：展开/收起只影响文字显隐）——收/展两态用同一
      内边距，头像零位移；文字淡出后超宽部分被 .side overflow 裁掉 */
-  padding: 12px 12px 10px 12px; flex: none;
+  padding: 12px 12px 10px 8px; flex: none;
 }
 .side-nav { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 2px 10px 8px 8px; }
 .side-foot { flex: none; padding: 8px 10px 12px 8px; }
@@ -150,7 +150,7 @@ body {
 .side-nav .tools { display: flex; flex-direction: column; gap: 2px; position: relative; }
 .gear {
   display: flex; align-items: center; width: 100%;
-  padding: 9px 8px 9px 14px;
+  padding: 9px 8px 9px 10px;
   background: transparent; color: var(--dim); border: 0; border-radius: var(--r-block, 12px);
   cursor: pointer; text-decoration: none;
   white-space: nowrap;
@@ -188,7 +188,7 @@ body {
 .dial-legend { display: flex; justify-content: space-between; font-size: 9px; color: var(--dim); }
 .side-toggle {
   display: flex; align-items: center; width: 100%;
-  padding: 9px 8px 9px 14px; margin-top: 4px;
+  padding: 9px 8px 9px 10px; margin-top: 4px;
   background: transparent; color: var(--dim); border: 0; border-radius: var(--r-block, 12px);
   cursor: pointer; white-space: nowrap; position: relative;
   transition: color var(--dur-fast, 0.18s), background-color var(--dur-fast, 0.18s), transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));

@@ -606,7 +606,7 @@ body {
 /* 换头像按钮：圆框右下角的小相机徽标（用户动作；小星只能开关图片模式，换不了图） */
 .avatar-wrap { position: relative; flex: none; }
 .avatar-edit {
-  position: absolute; right: -3px; bottom: -3px;
+  position: absolute; right: 0; bottom: 0;
   width: 16px; height: 16px; border-radius: 50%;
   border: none; cursor: pointer; padding: 0;
   background: var(--accent); color: #fff;

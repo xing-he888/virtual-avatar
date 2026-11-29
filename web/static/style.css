@@ -102,10 +102,17 @@ body {
   width: 56px;
   transition: width 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
 }
-.side-head { padding: 14px 12px 10px 18px; flex: none; }
+.side-head {
+  padding: 12px 12px 10px 18px; flex: none;
+  /* 头像位置全程连续的关键：收/展都只动 padding（可动画），不翻
+     justify-content（discrete 属性，瞬跳=抖动源头） */
+  transition: padding 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
+}
 .side.collapsed .side-head {
-  /* 收起态：身份块在 56px 轨内居中——头像中心 = 图标列中心 = 28px */
-  padding: 12px 0; display: flex; justify-content: center;
+  /* 收起态：padding-left 8.5 → 头像(38px)落在轨内正中（中心 27.5，
+     与图标列同轴），不再用 justify-content 瞬跳居中 */
+  padding: 12px 0 10px 8.5px;
+  transition: padding 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
 }
 .side-nav { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 2px 10px 8px 8px; }
 .side-foot { flex: none; padding: 10px 12px 12px 8px; border-top: 1px solid var(--line); }
@@ -156,7 +163,7 @@ body {
   background: transparent; color: var(--dim); border: 0; border-radius: var(--r-block, 12px);
   cursor: pointer; text-decoration: none;
   white-space: nowrap;
-  transition: color var(--dur-fast, 0.18s), background-color var(--dur-fast, 0.18s), transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  transition: color var(--dur-fast, 0.18s), background-color var(--dur-fast, 0.18s), transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), padding 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .gear:hover { color: var(--text); background: var(--panel2); }
 .gear:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -174,9 +181,13 @@ body {
               max-width 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s,
               margin-left 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
 }
+.side.collapsed .gear {
+  /* 行内边距也走相位过渡（跳变会让图标在收起瞬间横跳 1.5px） */
+  padding: 9px 10px 9px 10.5px;
+  transition: color var(--dur-fast, 0.18s), background-color var(--dur-fast, 0.18s), transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), padding 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
+}
 /* 收起态图标列精确居中（实测同轴 27.5 = 头像中心）：导航内边距 8 + 行
    内边距 10.5 + 半图标 9 = 27.5；展开态图标左缘 20 与收放钮对齐 */
-.side.collapsed .gear, .side.collapsed .side-toggle { padding-left: 10.5px; padding-right: 10px; }
 
 /* 收起态悬停提示浮层（app.js 挂 body 的 .side-tip——侧栏三层 overflow
    裁剪会吞伪元素，浮层走 fixed 定位绕开；原生 title 已从导航钮移除） */
@@ -209,12 +220,16 @@ body {
   padding: 9px 8px 9px 12px; margin-top: 4px;
   background: transparent; color: var(--dim); border: 0; border-radius: var(--r-block, 12px);
   cursor: pointer; white-space: nowrap; position: relative;
-  transition: color var(--dur-fast, 0.18s), background-color var(--dur-fast, 0.18s), transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  transition: color var(--dur-fast, 0.18s), background-color var(--dur-fast, 0.18s), transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), padding 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .side-toggle:hover { color: var(--text); background: var(--panel2); }
 .side-toggle svg { width: 18px; height: 18px; flex: none;
   transition: transform 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)); }
 .side.collapsed .side-toggle svg { transform: rotate(180deg); }
+.side.collapsed .side-toggle {
+  padding: 9px 10px 9px 10.5px;
+  transition: color var(--dur-fast, 0.18s), background-color var(--dur-fast, 0.18s), transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), padding 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
+}
 .side-toggle .s-label {
   margin-left: 12px; font-size: var(--fs-note, 13px); color: inherit;
   opacity: 1; max-width: 140px; overflow: hidden;

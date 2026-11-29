@@ -7,102 +7,124 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<main class="wrap">
-  <header class="topbar">
-    <div class="who">
-      <div class="avatar-wrap">
-        <div class="avatar" id="avatar">🙂</div>
-        <button class="avatar-edit" id="btnAvatar" title="换头像（选一张本地图，随时可换）" aria-label="换头像">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 8.5h2.8L8.2 6h7.6l1.4 2.5H20a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9.5a1 1 0 0 1 1-1z"/>
-            <circle cx="12" cy="13.8" r="3.1"/>
-          </svg>
-        </button>
-      </div>
-      <div class="who-text">
-        <div class="name">小星 <span class="state-chip" id="moodLabel">心情：平静</span></div>
-        <div class="sub" id="stateSub">刚醒 · 记忆 0 条</div>
+<div class="app">
+  <aside class="side" id="sideNav">
+    <div class="side-head">
+      <div class="who">
+        <div class="avatar-wrap">
+          <div class="avatar" id="avatar">🙂</div>
+          <button class="avatar-edit" id="btnAvatar" title="换头像（选一张本地图，随时可换）" aria-label="换头像">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 8.5h2.8L8.2 6h7.6l1.4 2.5H20a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9.5a1 1 0 0 1 1-1z"/>
+              <circle cx="12" cy="13.8" r="3.1"/>
+            </svg>
+          </button>
+        </div>
+        <div class="who-text">
+          <div class="name">小星 <span class="state-chip" id="moodLabel">心情：平静</span></div>
+          <div class="sub" id="stateSub">刚醒 · 记忆 0 条</div>
+        </div>
       </div>
     </div>
-    <div class="tools">
+    <nav class="side-nav">
+      <div class="tools">
+        <a class="gear" id="btnSea" href="/sea" data-tip="识海星图" aria-label="识海记忆星图">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.2"/>
+            <ellipse cx="12" cy="12" rx="9" ry="4.2" transform="rotate(-24 12 12)"/>
+            <circle cx="19.6" cy="7.6" r="1.1" fill="currentColor" stroke="none"/>
+          </svg>
+          <span class="s-label">识海星图</span>
+        </a>
+        <button class="gear" id="btnMem" data-tip="记忆面板" aria-label="记忆面板">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3.5" y="4.5" width="17" height="4.5" rx="1.2"/>
+            <path d="M5.5 9v8.7a1.8 1.8 0 0 0 1.8 1.8h9.4a1.8 1.8 0 0 0 1.8-1.8V9"/>
+            <path d="M10 13.2h4"/>
+          </svg>
+          <span class="s-label">记忆面板</span>
+        </button>
+        <button class="gear" id="btnGrowth" data-tip="成长面板" aria-label="成长面板">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20.5v-7.5"/>
+            <path d="M12 13C12 9.6 9.4 7 5.6 7c0 3.9 2.6 6 6.4 6z"/>
+            <path d="M12 11.6c0-3.1 2.3-5.4 6-5.4 0 3.5-2.4 5.4-6 5.4z"/>
+          </svg>
+          <span class="s-label">成长面板</span>
+        </button>
+        <button class="gear" id="btnClear" data-tip="清空聊天" aria-label="清空聊天窗口">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6.9 18.9h5l6.2-6.2a1.7 1.7 0 0 0 0-2.4l-2.9-2.9a1.7 1.7 0 0 0-2.4 0l-7.4 7.4a1.7 1.7 0 0 0 0 2.4l1.5 1.7z"/>
+            <path d="M9.6 10.8l4.3 4.3"/>
+          </svg>
+          <span class="s-label">清空聊天</span>
+        </button>
+        <div class="nav-wrap">
+          <button class="gear" id="btnTheme" data-tip="换主题" aria-label="换主题">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5 5l1.6 1.6M17.4 17.4 19 19M19 5l-1.6 1.6M6.6 17.4 5 19"/>
+            </svg>
+            <span class="s-label">换主题</span>
+          </button>
+          <!-- 主题菜单由 app.js 创建并挂 body（fixed 定位锚本按钮右侧） -->
+        </div>
+        <button class="gear" id="btnSettings" data-tip="设置" aria-label="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 7.5h8.2"/><circle cx="15.6" cy="7.5" r="2.1"/><path d="M17.7 7.5H20"/>
+            <path d="M4 16.5h2.3"/><circle cx="9.6" cy="16.5" r="2.1"/><path d="M11.7 16.5H20"/>
+          </svg>
+          <span class="s-label">设置</span>
+        </button>
+      </div>
+    </nav>
+    <div class="side-foot">
       <div class="dial-box" title="小星此刻在 效价×唤醒 平面上的位置与轨迹">
         <canvas id="dial" width="96" height="72"></canvas>
         <div class="dial-legend"><span>↑激动</span><span>←难受 愉悦→</span></div>
       </div>
-      <a class="gear" id="btnSea" href="/sea" title="识海：记忆星图（3D）" aria-label="识海记忆星图">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="3.2"/>
-          <ellipse cx="12" cy="12" rx="9" ry="4.2" transform="rotate(-24 12 12)"/>
-          <circle cx="19.6" cy="7.6" r="1.1" fill="currentColor" stroke="none"/>
+      <button class="side-toggle" id="btnSide" data-tip="收起导航" aria-label="收起导航">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14.5 5.5 8 12l6.5 6.5"/>
         </svg>
-      </a>
-      <button class="gear" id="btnMem" title="记忆面板：查看 / 修正 / 撤回小星记住的事" aria-label="记忆面板">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3.5" y="4.5" width="17" height="4.5" rx="1.2"/>
-          <path d="M5.5 9v8.7a1.8 1.8 0 0 0 1.8 1.8h9.4a1.8 1.8 0 0 0 1.8-1.8V9"/>
-          <path d="M10 13.2h4"/>
-        </svg>
-      </button>
-      <button class="gear" id="btnGrowth" title="成长面板：小星的性格、信任与自我认知——被经历慢慢塑造的部分" aria-label="成长面板">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 20.5v-7.5"/>
-          <path d="M12 13C12 9.6 9.4 7 5.6 7c0 3.9 2.6 6 6.4 6z"/>
-          <path d="M12 11.6c0-3.1 2.3-5.4 6-5.4 0 3.5-2.4 5.4-6 5.4z"/>
-        </svg>
-      </button>
-      <button class="gear" id="btnClear" title="清空聊天窗口（记忆和识海不动）" aria-label="清空聊天窗口">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M6.9 18.9h5l6.2-6.2a1.7 1.7 0 0 0 0-2.4l-2.9-2.9a1.7 1.7 0 0 0-2.4 0l-7.4 7.4a1.7 1.7 0 0 0 0 2.4l1.5 1.7z"/>
-          <path d="M9.6 10.8l4.3 4.3"/>
-        </svg>
-      </button>
-      <button class="gear" id="btnTheme" title="换主题（六种配色）" aria-label="换主题">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="4"/>
-          <path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5 5l1.6 1.6M17.4 17.4 19 19M19 5l-1.6 1.6M6.6 17.4 5 19"/>
-        </svg>
-      </button>
-      <button class="gear" id="btnSettings" title="API Key 等设置" aria-label="设置">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 7.5h8.2"/><circle cx="15.6" cy="7.5" r="2.1"/><path d="M17.7 7.5H20"/>
-          <path d="M4 16.5h2.3"/><circle cx="9.6" cy="16.5" r="2.1"/><path d="M11.7 16.5H20"/>
-        </svg>
+        <span class="s-label">收起导航</span>
       </button>
     </div>
-  </header>
+  </aside>
+  <main class="main">
+    <section class="chat" id="chat"></section>
 
-  <section class="chat" id="chat"></section>
-
-  <footer class="composer">
-    <div class="pic-preview" id="picPreview" hidden>
-      <img alt="预览">
-      <button class="pic-x" title="移除图片">✕</button>
+    <footer class="composer">
+      <div class="pic-preview" id="picPreview" hidden>
+        <img alt="预览">
+        <button class="pic-x" title="移除图片">✕</button>
+      </div>
+      <div class="composer-row">
+        <textarea id="input" rows="1" placeholder="跟小星说点什么…（Enter 发送，Shift+Enter 换行，可配图）"></textarea>
+        <button id="btnPic" class="assoc" title="发一张图片给小星看（他会看到并记住）" aria-label="发送图片">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3.5" y="7" width="17" height="12" rx="2.5"/>
+            <path d="M8.6 7l1.3-2.1h4.2L15.4 7"/>
+            <circle cx="12" cy="13" r="3.2"/>
+          </svg>
+        </button>
+        <button id="btnSend" class="send" aria-label="发送">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 19V5"/>
+            <path d="M5.5 11.5 12 5l6.5 6.5"/>
+          </svg>
+        </button>
+      </div>
+      <input type="file" id="filePic" accept="image/*" hidden>
+      <input type="file" id="fileAvatar" accept="image/*" hidden>
+    </footer>
+    <div class="foot-note">
+      记忆与情绪在本地（<code>data/xiaoxing.db</code>）·
+      <span id="llmState">检查 API Key…</span> ·
+      <span id="ttsState">语音…</span>
     </div>
-    <div class="composer-row">
-      <textarea id="input" rows="1" placeholder="跟小星说点什么…（Enter 发送，Shift+Enter 换行，可配图）"></textarea>
-      <button id="btnPic" class="assoc" title="发一张图片给小星看（他会看到并记住）" aria-label="发送图片">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3.5" y="7" width="17" height="12" rx="2.5"/>
-          <path d="M8.6 7l1.3-2.1h4.2L15.4 7"/>
-          <circle cx="12" cy="13" r="3.2"/>
-        </svg>
-      </button>
-      <button id="btnSend" class="send" aria-label="发送">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 19V5"/>
-          <path d="M5.5 11.5 12 5l6.5 6.5"/>
-        </svg>
-      </button>
-    </div>
-    <input type="file" id="filePic" accept="image/*" hidden>
-    <input type="file" id="fileAvatar" accept="image/*" hidden>
-  </footer>
-  <div class="foot-note">
-    记忆与情绪在本地（<code>data/xiaoxing.db</code>）·
-    <span id="llmState">检查 API Key…</span> ·
-    <span id="ttsState">语音…</span>
-  </div>
-</main>
+  </main>
+</div>
 
 <!-- 设置弹窗：留给你配置 API Key 的地方 -->
 <div class="mask" id="mask" hidden>

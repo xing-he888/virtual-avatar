@@ -588,7 +588,10 @@ function setThemeIcon(background) {
   currentBg = background || "deepspace";
   const b = $("btnTheme");
   if (!b) return;
-  b.innerHTML = currentBg === "ink" ? ICON_SUN : ICON_MOON;
+  // 2026-11-29 侧栏化：只换按钮内的 svg——innerHTML 整体覆盖会把 .s-label
+  // 文字标签冲掉（实测：换主题行的文字消失）
+  const svg = b.querySelector("svg");
+  if (svg) svg.outerHTML = currentBg === "ink" ? ICON_SUN : ICON_MOON;
   // 弹层当前项高亮（弹层晚于本函数定义，轮询首拍它可能还没挂上——判空兜底）
   document.querySelectorAll(".bg-menu button").forEach((x) =>
     x.classList.toggle("on", x.dataset.bg === currentBg));
@@ -938,10 +941,59 @@ for (const id of ["memMask", "cardMask"]) {
   modal.prepend(g);
 }
 
-// 滚动边缘效果（HIG scroll edge soft）：聊天内容滚过时顶栏边缘沉一分
-chatEl.addEventListener("scroll", () => {
-  document.querySelector(".topbar").classList.toggle("scrolled", chatEl.scrollTop > 4);
-}, { passive: true });
+// ---------- 收起态悬停提示（JS 浮层）----------
+// 为什么不用 CSS ::before：侧栏有三层 overflow 裁剪（.gear→.side-nav→
+// .side），伪元素定位到栏外必被吞（overflow-x:hidden 与 visible 不能共
+// 存）。单个浮层元素挂 body，fixed 定位跟随目标行，只在收起态出现。
+const sideTip = document.createElement("div");
+sideTip.className = "side-tip";
+sideTip.hidden = true;
+document.body.appendChild(sideTip);
+let sideTipFor = null;
+function sideTipShow(el) {
+  if (!sideNav.classList.contains("collapsed")) return;
+  const tip = el.dataset.tip;
+  if (!tip) return;
+  sideTip.textContent = tip;
+  sideTip.hidden = false;
+  sideTip.style.opacity = "0";
+  sideTip.style.transform = "translateY(-50%) translateX(-6px)";
+  const r = el.getBoundingClientRect();
+  sideTip.style.left = r.right + 14 + "px";
+  sideTip.style.top = r.top + r.height / 2 + "px";
+  requestAnimationFrame(() => {           // 下一帧滑入，过渡才生效
+    if (sideTipFor === el) {
+      sideTip.style.opacity = "1";
+      sideTip.style.transform = "translateY(-50%) translateX(0)";
+    }
+  });
+  sideTipFor = el;
+}
+function sideTipHide() {
+  sideTipFor = null;
+  sideTip.hidden = true;
+}
+
+// ---------- 左侧导航栏收放（2026-11-29 布局重构）----------
+// 双相位编排（收起=字先隐→栏变窄；展开=栏先宽→字后现）全部由 CSS 的
+// transition-delay 分状态表达，这里只切 .collapsed 一个类。状态记
+// localStorage 跨会话。
+const sideNav = $("sideNav");
+const btnSide = $("btnSide");
+function applySide(collapsed) {
+  sideNav.classList.toggle("collapsed", collapsed);
+  const tip = collapsed ? "展开导航" : "收起导航";
+  btnSide.dataset.tip = tip;
+  btnSide.setAttribute("aria-label", tip);
+  sideTipHide();
+  try { localStorage.setItem("sideCollapsed", collapsed ? "1" : ""); } catch (e) { /* 隐私模式忽略 */ }
+}
+btnSide.addEventListener("click", () => applySide(!sideNav.classList.contains("collapsed")));
+try { if (localStorage.getItem("sideCollapsed") === "1") applySide(true); } catch (e) { /* 同上 */ }
+for (const el of document.querySelectorAll(".side .gear, .side .side-toggle")) {
+  el.addEventListener("mouseenter", () => sideTipShow(el));
+  el.addEventListener("mouseleave", sideTipHide);
+}
 
 // 通用 toast（控件层玻璃 + 弹簧滑入）：底部居中、到点自灭、可提前撤下。
 // 替代旧 cam-toast 单件与 alert()——同步 alert 会阻塞渲染线程，不苹果。
@@ -1639,10 +1691,20 @@ BG_PRESETS.forEach(([key, name]) => {
   });
   bgMenu.appendChild(b);
 });
-$("btnTheme").after(bgMenu);
+// 菜单挂 body（不进侧栏）——.side 的 overflow:hidden 会裁掉栏外 flyout
+// （实测：菜单锚在 .nav-wrap 里时，收起态下整层被裁到不可见）。
+document.body.appendChild(bgMenu);
 $("btnTheme").addEventListener("click", (e) => {
   e.stopPropagation();
+  sideTipHide();          // 鼠标还悬在按钮上，别让提示叠在菜单第一项上
   bgMenu.hidden = !bgMenu.hidden;
+  if (!bgMenu.hidden) {
+    // fixed 定位锚在按钮右侧；贴底时向上让
+    const r = $("btnTheme").getBoundingClientRect();
+    bgMenu.style.left = r.right + 12 + "px";
+    bgMenu.style.top =
+      Math.max(8, Math.min(r.top - 6, window.innerHeight - bgMenu.offsetHeight - 12)) + "px";
+  }
 });
 document.addEventListener("click", (e) => {
   if (!bgMenu.hidden && !bgMenu.contains(e.target)) bgMenu.hidden = true;

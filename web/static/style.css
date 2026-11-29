@@ -93,14 +93,15 @@ body {
    收起态图标悬停有浮层提示（data-tip，走 ::before——::after 已被按压
    高光占用）。状态记 localStorage，跨会话保持。 */
 .side {
-  position: fixed; left: 0; top: 0; bottom: 0; z-index: 40;
+  position: fixed; left: 12px; top: 12px; bottom: 12px; z-index: 40;
   width: 208px; display: flex; flex-direction: column;
   background: var(--surface-top, rgba(255, 255, 255, 0.78));
   backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
   -webkit-backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
-  border-right: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 24px;   /* 内缘朝聊天列倒圆（squircle 见 @supports） */
   overflow: hidden;
-  transition: width 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
+  transition: width 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)), border-radius 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .side.collapsed {
   width: 56px;
@@ -371,12 +372,13 @@ body {
    不动（与左栏同架构：内容从面板底下穿过）。开关固定右上角（top 与左
    侧头像齐平），图标随面板状态翻转；状态记 localStorage。 */
 .detail {
-  position: fixed; right: 0; top: 0; bottom: 0; z-index: 40;
+  position: fixed; right: 12px; top: 12px; bottom: 12px; z-index: 40;
   width: 216px; display: flex; flex-direction: column;
   background: var(--surface-top, rgba(255, 255, 255, 0.78));
   backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
   -webkit-backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
-  border-left: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 24px;   /* 内缘朝聊天列倒圆（squircle 见 @supports） */
   transition: transform 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .detail.closed { transform: translateX(100%); }
@@ -402,7 +404,7 @@ body {
 }
 .detail .sub { white-space: normal; line-height: 1.6; text-align: center; }
 .detail-toggle {
-  position: fixed; top: 14px; right: 14px; z-index: 45;
+  position: fixed; top: 27px; right: 26px; z-index: 45;
   width: 34px; height: 34px; border-radius: 50%;
   background: var(--surface-top, rgba(255, 255, 255, 0.78));
   backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
@@ -788,7 +790,8 @@ body {
 /* ---------- 苹果化增强（渐进增强，全部可安全降级） ---------- */
 /* 连续曲率（squircle）：只给大圆角面板；小半径看不出差别不上 */
 @supports (corner-shape: squircle) {
-  .modal, .mem-modal, .tune-modal, .card-modal { corner-shape: squircle; }
+  .modal, .mem-modal, .tune-modal, .card-modal,
+  .side, .detail { corner-shape: squircle; }
 }
 /* 菜单进场（bg-menu 保留 [hidden] 硬切显隐——退场瞬时是菜单惯例） */
 @keyframes menu-in { from { opacity: 0; transform: scale(0.95) translateY(-4px); } }

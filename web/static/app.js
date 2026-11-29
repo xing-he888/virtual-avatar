@@ -990,6 +990,22 @@ function applySide(collapsed) {
 }
 btnSide.addEventListener("click", () => applySide(!sideNav.classList.contains("collapsed")));
 try { if (localStorage.getItem("sideCollapsed") === "1") applySide(true); } catch (e) { /* 同上 */ }
+
+// ---------- 右侧详情栏（心情 / 记忆计数 / PAD 罗盘）----------
+// fixed 覆盖层从右滑入滑出；开关固定右上角（与左侧头像齐平），不随面板
+// 滑走。面板状态记 localStorage；首访窄窗默认收起（宽屏默认展开）。
+const detailPanel = $("detailPanel");
+const btnDetail = $("btnDetail");
+function applyDetail(closed) {
+  detailPanel.classList.toggle("closed", closed);
+  btnDetail.setAttribute("aria-label", closed ? "展开情绪详情" : "收起情绪详情");
+  try { localStorage.setItem("detailClosed", closed ? "1" : ""); } catch (e) { /* 隐私模式忽略 */ }
+}
+btnDetail.addEventListener("click", () => applyDetail(!detailPanel.classList.contains("closed")));
+try {
+  const savedDetail = localStorage.getItem("detailClosed");
+  if (savedDetail === "1" || (savedDetail === null && window.innerWidth < 960)) applyDetail(true);
+} catch (e) { /* 同上 */ }
 for (const el of document.querySelectorAll(".side .gear, .side .side-toggle")) {
   el.addEventListener("mouseenter", () => sideTipShow(el));
   el.addEventListener("mouseleave", sideTipHide);

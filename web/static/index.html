@@ -21,8 +21,7 @@
           </button>
         </div>
         <div class="who-text">
-          <div class="name">小星 <span class="state-chip" id="moodLabel">心情：平静</span></div>
-          <div class="sub" id="stateSub">刚醒 · 记忆 0 条</div>
+          <div class="name">小星</div>
         </div>
       </div>
     </div>
@@ -79,10 +78,6 @@
       </div>
     </nav>
     <div class="side-foot">
-      <div class="dial-box" title="小星此刻在 效价×唤醒 平面上的位置与轨迹">
-        <canvas id="dial" width="96" height="72"></canvas>
-        <div class="dial-legend"><span>↑激动</span><span>←难受 愉悦→</span></div>
-      </div>
       <button class="side-toggle" id="btnSide" data-tip="收起导航" aria-label="收起导航">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M14.5 5.5 8 12l6.5 6.5"/>
@@ -124,6 +119,25 @@
       <span id="ttsState">语音…</span>
     </div>
   </main>
+
+  <!-- 右侧详情栏：心情 / 记忆计数 / PAD 罗盘（可滑入滑出；开关固定右上角，
+       与左侧头像齐平——两块 chrome 分居两翼，聊天列居中不动） -->
+  <aside class="detail" id="detailPanel">
+    <div class="detail-head"><span class="detail-title">此刻</span></div>
+    <div class="detail-body">
+      <div class="state-chip" id="moodLabel">心情：平静</div>
+      <div class="sub" id="stateSub">刚醒 · 记忆 0 条</div>
+      <div class="dial-box" title="小星此刻在 效价×唤醒 平面上的位置与轨迹">
+        <canvas id="dial" width="96" height="72"></canvas>
+        <div class="dial-legend"><span>↑激动</span><span>←难受 愉悦→</span></div>
+      </div>
+    </div>
+  </aside>
+  <button class="detail-toggle" id="btnDetail" aria-label="收起情绪详情">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M9.5 5.5 16 12l-6.5 6.5"/>
+    </svg>
+  </button>
 </div>
 
 <!-- 设置弹窗：留给你配置 API Key 的地方 -->

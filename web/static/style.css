@@ -103,10 +103,17 @@ body {
   transition: width 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
 }
 .side-head { padding: 14px 12px 10px 18px; flex: none; }
+.side.collapsed .side-head {
+  /* 收起态：身份块在 56px 轨内居中——头像中心 = 图标列中心 = 28px */
+  padding: 12px 0; display: flex; justify-content: center;
+}
 .side-nav { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 2px 10px 8px 8px; }
-.side-foot { flex: none; padding: 10px 12px 12px 12px; border-top: 1px solid var(--line); }
+.side-foot { flex: none; padding: 10px 12px 12px 8px; border-top: 1px solid var(--line); }
 
-.who { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.who {
+  display: flex; align-items: center; gap: 11px; min-width: 0;
+  transition: gap 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
+}
 .avatar {
   width: 38px; height: 38px; border-radius: 50%; font-size: 20px; flex: none;
   display: flex; align-items: center; justify-content: center;
@@ -120,10 +127,18 @@ body {
 .avatar svg { width: 100%; height: 100%; display: block; }  /* 手绘头像撑满圆框 */
 .msg .bubble + .bubble { margin-top: 8px; }  /* 分段连发：同一行的相邻泡留一口气 */
 .who-text {
-  min-width: 0; opacity: 1; white-space: nowrap;
-  transition: opacity 0.2s var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) 0.16s;
+  min-width: 0; opacity: 1; white-space: nowrap; overflow: hidden; max-width: 170px;
+  transition: opacity 0.2s var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) 0.16s,
+              max-width 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)),
+              margin-left 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
-.side.collapsed .who-text { opacity: 0; transition: opacity 0.12s var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)); }
+.side.collapsed .who-text {
+  opacity: 0; max-width: 0; margin-left: 0;
+  transition: opacity 0.12s var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+              max-width 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s,
+              margin-left 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
+}
+.side.collapsed .who { gap: 0; transition: gap 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s; }
 .name { font-weight: 600; font-size: var(--fs-head, 15px); letter-spacing: 0.2px; }
 .state-chip {
   font-size: var(--fs-caption, 12px); font-weight: 400; color: var(--dim);
@@ -159,6 +174,9 @@ body {
               max-width 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s,
               margin-left 0.3s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)) 0.14s;
 }
+/* 收起态图标列精确居中（实测同轴 27.5 = 头像中心）：导航内边距 8 + 行
+   内边距 10.5 + 半图标 9 = 27.5；展开态图标左缘 20 与收放钮对齐 */
+.side.collapsed .gear, .side.collapsed .side-toggle { padding-left: 10.5px; padding-right: 10px; }
 
 /* 收起态悬停提示浮层（app.js 挂 body 的 .side-tip——侧栏三层 overflow
    裁剪会吞伪元素，浮层走 fixed 定位绕开；原生 title 已从导航钮移除） */

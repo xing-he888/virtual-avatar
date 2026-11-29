@@ -311,6 +311,7 @@ function addBubble(role, text, extra) {
   row.append(av, col);
   chatEl.appendChild(row);
   chatEl.scrollTop = chatEl.scrollHeight;
+  syncHero();
   return b;
 }
 
@@ -529,6 +530,7 @@ function addVoiceBubble(seconds, src, tip, voiceId) {
   row.append(av, col);
   chatEl.appendChild(row);
   chatEl.scrollTop = chatEl.scrollHeight;
+  syncHero();
   if (!src) {
     // 死气泡：音频随旧页面没了，但服务端内存里暂存着最近 24 条——
     // 凭经历层的 id 标记找回，找回失败才真的只剩摘要
@@ -646,6 +648,78 @@ function addWanderBubble(w) {
   row.append(av, col);
   chatEl.appendChild(row);
   chatEl.scrollTop = chatEl.scrollHeight;
+  syncHero();
+}
+
+// ---------- 空态首页（hero）----------
+// 用户裁决（2026-11-29）：只在聊天窗口一条消息都没有时展示，其余时刻
+// 永远保持原样。判定基准 = 窗口 DOM 里有没有 .msg（含游移泡——游移也
+// 算聊天记录），挂在全部消息写入点之后：addBubble / addWanderBubble /
+// backfillTold / restoreHistory / clearChat。
+let heroGoneTimer = 0;
+function syncHero() {
+  const hero = $("hero");
+  if (!hero) return;
+  const empty = !document.querySelector("#chat .msg");
+  if (empty) {
+    clearTimeout(heroGoneTimer);
+    hero.hidden = false;
+    requestAnimationFrame(() => hero.classList.add("on"));
+    document.body.classList.add("hero-on");
+  } else if (!hero.hidden || document.body.classList.contains("hero-on")) {
+    hero.classList.remove("on");
+    document.body.classList.remove("hero-on");
+    clearTimeout(heroGoneTimer);
+    heroGoneTimer = setTimeout(() => { hero.hidden = true; }, 500);
+  }
+}
+
+// 空态数据渲染（refreshState 每 4s 调）：日期/问候/副标题/统计/游移/话题。
+// hero 隐藏时也照常更新——纯 textContent 写入，零成本，省一套显隐分支
+let lastTopic = "";
+function renderHero(s) {
+  const hero = $("hero");
+  if (!hero) return;
+  const d = new Date();
+  const wk = "周" + "日一二三四五六"[d.getDay()];
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  $("heroDate").textContent = `${d.getMonth() + 1}月${d.getDate()}日 ${wk} · ${hh}:${mm}`;
+  const h = d.getHours();
+  const greet = h < 5 ? "夜深了" : h < 11 ? "早上好" : h < 13 ? "中午好" : h < 18 ? "下午好" : "晚上好";
+  $("heroTitle").textContent = `${greet}，小星`;
+  const p = s.mood ? s.mood.p : 0;
+  const feel = p >= 0.35 ? "今天心情不错" : p <= -0.3 ? "今天心情有点低落" : "今天心情挺平静";
+  $("heroSub").textContent = `${feel}，记了 ${s.n_obs_today != null ? s.n_obs_today : 0} 条，想聊聊什么？`;
+  $("heroNFact").textContent = s.n_facts != null ? s.n_facts : "–";
+  $("heroNObs").textContent = s.n_obs != null ? s.n_obs : "–";
+  if (s.mood) {
+    $("heroMood").textContent = s.mood.label;
+    $("dtMood").textContent = "此刻 · " + s.mood.label;
+  }
+  // 头像：照片模式跟随侧栏头像的 img；手绘/emoji 模式落情绪表情
+  const avImg = $("avatar") && $("avatar").querySelector("img");
+  const hImg = $("heroAvaImg"), hEmoji = $("heroAvaEmoji");
+  if (avImg && avImg.src) {
+    if (hImg.src !== avImg.src) hImg.src = avImg.src;
+    hImg.hidden = false; hEmoji.hidden = true;
+  } else {
+    hImg.hidden = true; hEmoji.hidden = false;
+    hEmoji.textContent = s.mood ? s.mood.emoji : "🙂";
+  }
+  // 游移一行：有存货才亮（数据现成：s.wander.thoughts）
+  const hw = $("heroWander");
+  if (s.wander && s.wander.thoughts && s.wander.thoughts.length) {
+    hw.textContent = "💭 刚才我在想：" + s.wander.thoughts[0];
+    hw.hidden = false;
+  } else hw.hidden = true;
+  // 上次话题 chip：没有够分量的历史就整个藏掉
+  lastTopic = s.last_topic || "";
+  const cr = $("chipResume");
+  if (lastTopic) {
+    cr.textContent = "继续上次：" + (lastTopic.length > 14 ? lastTopic.slice(0, 14) + "…" : lastTopic);
+    cr.hidden = false;
+  } else cr.hidden = true;
 }
 
 // 模型是否已配置：refreshState 每 4s 刷新一次，调教台拿它做降级文案
@@ -675,6 +749,7 @@ async function refreshState() {
     // 顶栏副标题只报记忆/经历数（用户裁决 2026-11-14：自我叙事不上顶栏，
     // 它在 🌱 成长面板的「自我认知」栏和给小星的提示词里继续存在）
     $("stateSub").textContent = `记忆 ${s.n_facts} 条 / 经历 ${s.n_obs} 条`;
+    renderHero(s);                       // 空态首页数据（hero 隐藏时也照常刷）
     const llm = $("llmState");
     llmOn = !!s.llm.has_key;
     // 状态条元素已从页面删除（2026-11-29 用户裁决：删 foot-note）——
@@ -1784,6 +1859,7 @@ async function backfillTold() {
       if (rec.role === "xiaoxing") gotXiaoxing = true;
       trackTold(rec.oid);
     }
+    syncHero();
     // 小星的行落了（语音条或文字降级）＝等待有了结果：撤「语音在路上」
     // 占位泡。用户自己的新消息不算（别把别人的等待提前结束）
     if (voiceWaitRow && gotXiaoxing) { voiceWaitRow.remove(); voiceWaitRow = null; }
@@ -1809,6 +1885,7 @@ async function restoreHistory() {
       else if (rec.channel === "voice") addVoiceBubble(rec.seconds || 0, null, rec.text, rec.voice_id);
       else addXiaoxingBubbles(rec.text, rec);
     }
+    syncHero();
   } catch (e) { /* 服务没起，忽略 */ }
 }
 
@@ -1838,6 +1915,7 @@ async function clearChat() {
     await fetch("/api/clear_chat", { method: "POST", body: "{}" });
   } catch (e) { /* 服务没起也照常清视图 */ }
   chatEl.innerHTML = "";     // 静默清空：不加确认气泡（用户裁决：不需要提醒）
+  syncHero();
   refreshState();
 }
 
@@ -1845,6 +1923,20 @@ refreshState();
 setInterval(refreshState, 4000);
 restoreHistory();
 $("btnClear").addEventListener("click", clearChat);
+
+// ---------- 空态首页三个 chip（全部零 API：只预填/开面板，不直接发送） ----------
+$("chipResume").addEventListener("click", () => {
+  if (!lastTopic) return;
+  const i = $("input");
+  i.value = `接着上次聊的「${lastTopic}」——`;
+  i.focus();
+});
+$("chipNow").addEventListener("click", () => {
+  const i = $("input");
+  i.value = "此刻：";
+  i.focus();
+});
+$("chipMem").addEventListener("click", () => openMemories());
 $("btnPic").addEventListener("click", () => $("filePic").click());
 $("filePic").addEventListener("change", (e) => {
   const f = e.target.files[0];

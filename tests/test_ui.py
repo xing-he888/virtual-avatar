@@ -495,5 +495,37 @@ ok("按用户贴给你的人设卡扮演" in _p and "姓名：温杳" in _p,
 ok(app.card_clear()["removed"] is True, "撕长卡")
 ok(app.card_get() is None, "撕后 None（长卡）")
 
+# ---------------------------------------------------------------- [12] 空态首页
+print("\n[12] 空态首页 hero：只在窗口空时展示（用户裁决 2026-11-29）")
+# 显隐铁律：判定基准 = 窗口有没有 .msg（含游移泡），挂在全部消息写入点
+for _id in ("hero", "heroDate", "heroTitle", "heroSub", "heroNFact",
+            "heroNObs", "heroMood", "heroWander", "chipResume",
+            "chipNow", "chipMem", "heroAvaImg", "dtMood"):
+    ok('id="%s"' % _id in _html, "空态首页元素存在：#" + _id)
+ok('<section class="hero" id="hero" hidden>' in _html,
+   "hero 天生 hidden（首帧不闪）")
+ok('document.querySelector("#chat .msg")' in _js,
+   "hero 判定基准 = 窗口 .msg（游移泡也算聊天记录）")
+ok(_js.count("syncHero();") >= 5,
+   "syncHero 挂满消息写入点（addBubble/addWander/addVoice/回填/还原/清屏）")
+ok("renderHero(s);" in _js, "refreshState 每拍喂 hero 数据")
+# 三个 chip 全部零 API：预填/开面板，绝不直接发送
+ok('接着上次聊的「${lastTopic}」——' in _js, "话题 chip 预填不发送")
+ok('i.value = "此刻："' in _js, "记录此刻 chip 预填不发送")
+ok('$("chipMem").addEventListener("click", () => openMemories());' in _js,
+   "翻翻回忆 chip 开记忆面板")
+# 非空态逐像素不变：dt 标签只在 body.hero-on 展开，hero 走 token+字面回退
+ok("body.hero-on .dt-label" in _css and "body.hero-on .detail-toggle" in _css,
+   "此刻胶囊标签只在空态展开（有对话后按钮与旧版一致）")
+ok("var(--mood-hue, 45)" in _css and "var(--r-panel, 20px)" in _css,
+   "hero 样式 token 带字面回退（7d18172 纪律）")
+# 服务端字段：今天的经历增量 + 上次话题
+_st = app.state()
+ok(isinstance(_st.get("n_obs_today"), int) and _st["n_obs_today"] >= 0,
+   "state.n_obs_today = 今天 0 点起的经历增量")
+_lt2 = _st.get("last_topic")
+ok(_lt2 is None or (isinstance(_lt2, str) and len(_lt2) >= 6),
+   "state.last_topic = 最近一条 ≥6 字的用户原话（无则 None）")
+
 app.shutdown()
 print("\n全部通过：%d 项断言" % PASS)

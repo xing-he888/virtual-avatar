@@ -89,6 +89,36 @@
   <main class="main">
     <section class="chat" id="chat"></section>
 
+    <!-- 空态首页（hero）：仅聊天窗口一条消息都没有时展示（用户裁决
+         2026-11-29：有对话后永远保持原样）。首条消息/游移泡/历史回填
+         一出现即整体淡出（app.js syncHero 挂在全部消息写入点之后） -->
+    <section class="hero" id="hero" hidden>
+      <div class="hero-inner">
+        <div class="hero-date" id="heroDate"></div>
+        <div class="hero-head">
+          <div class="hero-ava">
+            <img id="heroAvaImg" alt="小星头像" hidden>
+            <span id="heroAvaEmoji" hidden></span>
+          </div>
+          <div class="hero-who">
+            <h1 class="hero-title" id="heroTitle"></h1>
+            <p class="hero-sub" id="heroSub"></p>
+          </div>
+        </div>
+        <div class="hero-stats">
+          <div class="stat-chip"><span class="stat-k">记忆</span><span class="stat-v" id="heroNFact">–</span></div>
+          <div class="stat-chip"><span class="stat-k">经历</span><span class="stat-v" id="heroNObs">–</span></div>
+          <div class="stat-chip stat-mood"><span class="stat-k">心情</span><span class="stat-v" id="heroMood">–</span></div>
+        </div>
+        <p class="hero-wander" id="heroWander" hidden></p>
+        <div class="hero-chips">
+          <button class="hero-chip" id="chipResume" hidden></button>
+          <button class="hero-chip" id="chipNow">记录此刻</button>
+          <button class="hero-chip" id="chipMem">翻翻回忆</button>
+        </div>
+      </div>
+    </section>
+
     <footer class="composer">
       <div class="pic-preview" id="picPreview" hidden>
         <img alt="预览">
@@ -138,6 +168,9 @@
     </div>
   </aside>
   <button class="detail-toggle" id="btnDetail" aria-label="收起情绪详情">
+    <!-- 标签只在空态（body.hero-on）展开成「此刻 · 心情」胶囊，其余时刻
+         按钮与原来逐像素一致（用户裁决：有对话后保持不变） -->
+    <span class="dt-label" id="dtMood"></span>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M9.5 5.5 16 12l-6.5 6.5"/>
     </svg>

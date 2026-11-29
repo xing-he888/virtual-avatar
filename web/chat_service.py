@@ -2088,6 +2088,30 @@ class ChatServer:
             told_sql += " AND t > ?"
             told_params.append(cleared)
         last_told = dh.store.con.execute(told_sql, told_params).fetchone()[0]
+        # 空态首页（hero）数据（2026-11-29 用户裁决：仅聊天窗口空时展示）：
+        # ·「今天记了 N 条」= 今天 0 点起的经历增量（与右栏「经历」同口径，
+        #   都是 obs 全表，只裁时间段）——副标题「今天心情不错，记了 N 条」用
+        # ·「上次话题」= 最近一条 ≥6 字的用户原话（文本/语音）——长度门槛
+        #   天然跳过「？」「哈哈」这类零信息短句，不做任何语义理解；语音条
+        #   目前只有小星发（source=小星），voice 在这里是未来兜底。清屏标记
+        #   在场时只看被清之前的内容：hero 只在窗口空时展示，而窗口空 ⇒
+        #   清屏后没有新 told ⇒ 指回的正好是被清掉的那段对话（与 last_told
+        #   回填同一条时间线纪律）
+        _lt = time.localtime()
+        _day0 = time.mktime((_lt.tm_year, _lt.tm_mon, _lt.tm_mday,
+                             0, 0, 0, 0, 0, -1))
+        n_today = dh.store.con.execute(
+            "SELECT COUNT(*) FROM obs WHERE t >= ?", (_day0,)).fetchone()[0]
+        topic_sql = ("SELECT payload FROM obs WHERE kind='told' "
+                     "AND source='用户' AND channel IN ('text','voice') "
+                     "AND length(payload) >= 6")
+        topic_params = []
+        if cleared is not None:
+            topic_sql += " AND t < ?"
+            topic_params.append(cleared)
+        topic_sql += " ORDER BY t DESC LIMIT 1"
+        _trow = dh.store.con.execute(topic_sql, topic_params).fetchone()
+        last_topic = _trow[0] if _trow else None
         return dict(mood=mood_snapshot(dh),
                     narrs=[r[1] for r in dh.store.self_narrs()],
                     wander=self.last_wander,
@@ -2098,7 +2122,9 @@ class ChatServer:
                     voice_ref=self.voice_ref_meta(),
                     n_facts=n_active,
                     last_told=last_told,
-                    n_obs=dh.store.obs_count())
+                    n_obs=dh.store.obs_count(),
+                    n_obs_today=n_today,
+                    last_topic=last_topic)
 
     # ------------------------------------------------ 联想记忆
     def related_for(self, text, exclude_facts=(), focus="", question=""):

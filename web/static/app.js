@@ -895,14 +895,24 @@ function makeSectionCollapsible(sec, collapsed) {
 }
 
 // ---------- 弹窗 sheet 化（iOS sheet 语义，2026-11-29 苹果化）----------
-// 旧式 hidden 硬切零过渡；mask 现在恒在 DOM（opacity + pointer-events 控
-// 显隐），.open 进出场由 --ease-spring 驱动；补上苹果 sheet 的标配：遮罩
-// 点击关闭 + Esc 关最上层（此前两者都没有，只能找 ✕）。.mask[hidden] 规
-// 则保留作安全网（ARCHITECTURE 约定：写了 display 的盒子自带 [hidden]）。
+// .open 进出场由 --ease-spring 驱动；补上苹果 sheet 的标配：遮罩点击关
+// 闭 + Esc 关最上层（此前两者都没有，只能找 ✕）。
+// ⚠ 五个 mask 在 HTML 里天生带 hidden 属性——open/close 必须**同时管
+// hidden 位**，否则被安全网 .mask[hidden]{display:none} 压成永远看不见
+// （实测踩坑：只切类不动 hidden，按钮「按了没反应」）。closeMask 延迟
+// 落 hidden 是给退场过渡留 200ms（dur-fast=.18s），提前重开则跳过。
 const MASK_IDS = ["cardMask", "tuneMask", "growMask", "memMask", "mask"];  // 后开在上
-function openMask(id) { $(id).classList.add("open"); }
-function closeMask(id) { $(id).classList.remove("open"); }
-function maskOpen(id) { return $(id).classList.contains("open"); }
+function openMask(id) {
+  const m = $(id);
+  m.hidden = false;
+  m.classList.add("open");
+}
+function closeMask(id) {
+  const m = $(id);
+  m.classList.remove("open");
+  setTimeout(() => { if (!m.classList.contains("open")) m.hidden = true; }, 200);
+}
+function maskOpen(id) { return $(id).classList.contains("open") && !$(id).hidden; }
 for (const id of MASK_IDS) {
   $(id).addEventListener("click", (e) => { if (e.target === $(id)) closeMask(id); });
 }

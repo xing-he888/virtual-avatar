@@ -677,13 +677,18 @@ async function refreshState() {
     $("stateSub").textContent = `记忆 ${s.n_facts} 条 / 经历 ${s.n_obs} 条`;
     const llm = $("llmState");
     llmOn = !!s.llm.has_key;
-    if (s.llm.has_key) {
-      llm.textContent = `模型已配置（…${s.llm.tail} · ${s.llm.model}）`;
-    } else {
-      llm.textContent = "未配置 API Key —— 离线模式：记忆问答可用";
+    // 状态条元素已从页面删除（2026-11-29 用户裁决：删 foot-note）——
+    // llmOn 这个「有没有 Key」标志位还要喂给语音/工具路径，轮询照常跑，
+    // 只是 DOM 更新做了空值保护
+    if (llm) {
+      if (s.llm.has_key) {
+        llm.textContent = `模型已配置（…${s.llm.tail} · ${s.llm.model}）`;
+      } else {
+        llm.textContent = "未配置 API Key —— 离线模式：记忆问答可用";
+      }
     }
     const tts = $("ttsState");
-    if (s.tts) {
+    if (llm && tts && s.tts) {
       if (s.tts.state === "ready") {
         tts.textContent = `🔊 语音就绪（${s.tts.device}）`;
       } else if (s.tts.state === "failed") {

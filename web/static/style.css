@@ -318,7 +318,7 @@ body {
    底板矩形已删（用户裁决：只要椭圆输入框，做成悬浮效果）。fixed 锚
    50vw + 侧栏改悬浮覆盖层 ⇒ 侧栏收/展全程输入框位置钉死不动。 */
 .composer {
-  position: fixed; bottom: 34px; left: 50vw; transform: translateX(-50%);
+  position: fixed; bottom: 20px; left: 50vw; transform: translateX(-50%);
   width: min(712px, 92vw); z-index: 5; padding: 0;
   display: flex; flex-direction: column;
 }
@@ -363,8 +363,8 @@ body {
 .assoc:hover { color: var(--text); background: var(--panel2); }
 .assoc:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .assoc svg { width: 19px; height: 19px; }
-.foot-note { text-align: center; font-size: var(--fs-chip, 11px); color: var(--dim); padding: 6px 0 12px; }
-.foot-note code { color: var(--dim); font-variant-numeric: tabular-nums; }
+/* foot-note 状态条已删（2026-11-29 用户裁决）——模型/语音状态只在设置
+   弹窗里看；llmOn 标志位仍在轮询里维护，语音决策不受影响 */
 
 /* ---------- 右侧详情栏（心情 / 记忆计数 / PAD 罗盘）----------
    fixed 覆盖层镜像左侧栏（玻璃材料），transform 滑入滑出；聊天列居中
@@ -615,7 +615,7 @@ body {
   .side .who-text, .side .dial-box, .side .s-label { display: none; }
   .side-head { padding: 12px 0 8px; display: flex; justify-content: center; }
   .who { gap: 0; }
-  .composer { width: 92vw; bottom: 24px; }
+  .composer { width: 92vw; bottom: 16px; }
   .chat { padding: 16px 12px 110px; }
   .msg { max-width: 92%; }
 }

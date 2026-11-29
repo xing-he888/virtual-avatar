@@ -355,6 +355,16 @@ ok(r["replaced"] is False, "首贴不算替换")
 r2 = card.set(CARD + " 追加", t=9001.0)
 ok(r2["replaced"] is True and r2["prev_n"] == len(CARD), "再贴 = 覆盖替换旧卡")
 ok(card.get()["text"].endswith("追加"), "读到的是新卡（覆盖生效）")
+# 2026-11-29 苹果化回归：预览管线零截断（HIG 截断铁律——此前每段截 60 字
+# 且第一个【之前的前导整段蒸发，用户看到「文字被移除」；现在全文 + leading）
+ok(r2["leading"] == "请按照下面的设定跟我玩角色扮演。",
+   "前导开场白单独返回（不再蒸发）", str(r2.get("leading")))
+long_body = "很" * 200
+r_long = card.set("【你的信息】" + long_body, t=9001.2)
+ok(r_long["ok"] is True and len(r_long["sections"][0]["text"]) == 200,
+   "段全文返回（不再截 60 字）", str(len(r_long["sections"][0]["text"])))
+ok(r_long["leading"] == "", "无前导时 leading 为空串")
+card.set(CARD + " 追加", t=9001.3)   # 恢复现场，供后续 prompt 断言
 blk = card.prompt_block()
 ok("人设卡" in blk and "温杳" in blk, "卡全文进提示词")
 ok("不是本轮对话" in blk, "防注入包装：设定≠本轮指令")
@@ -452,8 +462,12 @@ ok(d99.growth.directives.live_rows() and
    all(r["source"] == "card" for r in d99.growth.directives.live_rows()),
    "重贴后活行只有新卡份额")
 ok(abs(d10.growth.directives.trait_sum()["A"]) < 1e-9, "回收后份额归零")
-ok(abs(d10.growth.traits.get()["A"] - 0.35) < 1e-9,
-   "已写入的特质不回退（「长出来的部分撤不回来」，400 天后自然回落）")
+# 2026-11-29 修正过期断言：切卡回滚语义（commit 0334000 用户裁决「换卡=
+# 恢复基准再施加」）下，撕卡按实进量回滚到无卡基准——特质回到出厂 0.60，
+# 不再停留在此卡写过的 0.35（旧断言锁的是回滚语义之前的行为，上次只更了
+# test_growth [15]，这里补齐）
+ok(abs(d10.growth.traits.get()["A"] - 0.60) < 1e-9,
+   "撕卡按实进量回滚到无卡基准（0.60，0334000 切卡回滚语义）")
 # 缓存失效作用在 persona 实例上（P2-2 同型坑）
 p7 = Persona(d10)
 ok(p7.directives.trait_sum()["A"] == 0.0, "persona.directives 缓存也被失效（面板不显示假账）")

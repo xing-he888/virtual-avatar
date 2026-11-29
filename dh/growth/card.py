@@ -48,8 +48,9 @@ class PersonaCard:
 
     # ------------------------------------------------ 读
     def get(self):
-        """返回 dict(text, t, sections) 或 None。sections 是归整后的字段
-        预览（【姓名】→ 温杳），供前端确认页展示。"""
+        """返回 dict(text, t, sections, leading) 或 None。sections 是归整后
+        的字段**全文**（【姓名】→ 温杳…整段），leading 是第一个【之前的
+        开场白（不再蒸发），供前端确认页展示。"""
         raw = self.store.get_meta("persona_card")
         if not raw:
             return None
@@ -57,9 +58,11 @@ class PersonaCard:
             data = json.loads(raw)
         except ValueError:
             return None
-        return dict(text=data.get("text", ""),
+        text = data.get("text", "")
+        sections, leading = _sections(text)
+        return dict(text=text,
                     t=float(data.get("t", 0.0)),
-                    sections=_sections(data.get("text", "")))
+                    sections=sections, leading=leading)
 
     def active(self):
         """进提示词的现役卡片文本（无卡返回 None）。"""
@@ -78,8 +81,8 @@ class PersonaCard:
         prev = self.get()
         data = dict(text=text, t=float(t) if t is not None else _now())
         self.store.set_meta("persona_card", json.dumps(data, ensure_ascii=False))
-        return dict(ok=True, n_chars=len(text),
-                    sections=_sections(text),
+        sections, leading = _sections(text)
+        return dict(ok=True, n_chars=len(text), sections=sections, leading=leading,
                     replaced=bool(prev), prev_n=len(prev["text"]) if prev else 0)
 
     def clear(self):
@@ -121,12 +124,13 @@ class PersonaCard:
         return out
 
     def preview(self, limit=200):
-        """给前端确认页的预览（归整字段 + 字数）。"""
+        """给前端确认页的预览（归整字段全文 + 前导 + 字数）。"""
         card = self.get()
         if not card:
             return None
         return dict(text=card["text"], t=card["t"], n=len(card["text"]),
-                    sections=card["sections"][:limit])
+                    sections=card["sections"][:limit],
+                    leading=card.get("leading", ""))
 
 
 # ---------------------------------------------------------------- 净化
@@ -139,16 +143,25 @@ def _sanitize_card(text):
 
 
 def _sections(text):
-    """归整字段预览：扫描所有【xx】标题，取到下一个【前的内容做摘要。"""
-    out, spans = [], list(_SECTION_RE.finditer(text or ""))
+    """归整字段预览：扫描所有【xx】标题，取到下一个【前的**全文**。
+
+    2026-11-29 苹果化重构（HIG 截断铁律：滚动区内不静默截断，除非给
+    「读完整版」的口子）——这里曾经每段只留 60 字 +「…」，且第一个【
+    之前的前导文字整段蒸发，前端拿到的预览天生残缺，用户看到的就是
+    「文字被移除」。现在：数据管线零截断（原文本来全文进提示词，预览
+    也给全文），折叠是前端显示层的职责（makeCollapsible）；前导文字
+    （第一个【之前的开场白）归入 leading 字段单独返回，不再丢失。
+    """
+    text = text or ""
+    out, spans = [], list(_SECTION_RE.finditer(text))
+    leading = text[:spans[0].start()].strip() if spans else text.strip()
     for i, m in enumerate(spans):
         start = m.end()
         end = spans[i + 1].start() if i + 1 < len(spans) else len(text)
         body = (text[start:end] or "").strip()
         if body:
-            out.append(dict(key=m.group(1).strip(),
-                            text=body[:60] + ("…" if len(body) > 60 else "")))
-    return out
+            out.append(dict(key=m.group(1).strip(), text=body))
+    return out, leading
 
 
 def _now():

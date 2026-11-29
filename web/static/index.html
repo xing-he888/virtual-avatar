@@ -125,11 +125,20 @@
   <aside class="detail" id="detailPanel">
     <div class="detail-head"><span class="detail-title">此刻</span></div>
     <div class="detail-body">
-      <div class="state-chip" id="moodLabel">心情：平静</div>
-      <div class="sub" id="stateSub">刚醒 · 记忆 0 条</div>
-      <div class="dial-box" title="小星此刻在 效价×唤醒 平面上的位置与轨迹">
-        <canvas id="dial" width="96" height="72"></canvas>
-        <div class="dial-legend"><span>↑激动</span><span>←难受 愉悦→</span></div>
+      <div class="detail-sec">
+        <div class="detail-t">情绪</div>
+        <div class="state-chip" id="moodLabel">心情：平静</div>
+      </div>
+      <div class="detail-sec">
+        <div class="detail-t">记忆</div>
+        <div class="sub" id="stateSub">刚醒 · 记忆 0 条</div>
+      </div>
+      <div class="detail-sec">
+        <div class="detail-t">情绪坐标</div>
+        <div class="dial-box" title="小星此刻在 效价×唤醒 平面上的位置与轨迹">
+          <canvas id="dial" width="96" height="72"></canvas>
+          <div class="dial-legend"><span>↑激动</span><span>←难受 愉悦→</span></div>
+        </div>
       </div>
     </div>
   </aside>

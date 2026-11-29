@@ -126,6 +126,10 @@
    `.mask`、`.pic-preview` 这类写了 `display: flex/inline-block` 的盒子，
    `el.hidden = true` 完全不生效。项目里的写法：
    `.mask[hidden] { display: none; }`、`.pic-preview[hidden] { display: none; }`。
+   （2026-11-29 苹果化后：五个弹窗的**开合走 `.open` 类**——mask 恒在
+   DOM，`opacity + pointer-events` 控显隐，`.mask .modal` 弹簧进出；
+   `openMask/closeMask` 是唯一入口，别再写 `.hidden = true`。遮罩点击
+   与 Esc 可关闭。`.mask[hidden]` 规则保留作安全网，未删。）
 2. **`.composer` 是纵向 flex**。图片预览（`#picPreview`）与输入行
    （`.composer-row`）是兄弟节点，靠 `flex-direction: column` 上下堆叠；
    漏掉它就是左右并排，预览跑到输入框左边。清预览时用

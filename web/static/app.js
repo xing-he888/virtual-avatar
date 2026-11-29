@@ -704,7 +704,7 @@ async function openSettings() {
   $("setUrl").value = s.base_url || "";
   $("setModel").value = s.model || "";
   $("testResult").textContent = "";
-  $("mask").hidden = false;
+  openMask("mask");
   openVoiceRefState();     // 音色区状态（当前用默认还是克隆）
 }
 
@@ -738,7 +738,7 @@ async function testConn() {
 const REL_LABEL = { 0: "亲眼", 1: "亲口", 2: "听说", 3: "推断", 4: "先验" };
 
 async function openMemories() {
-  $("memMask").hidden = false;
+  openMask("memMask");
   const list = $("memList");
   let s;
   try {
@@ -856,8 +856,104 @@ function growBar(v) {                      // v ∈ [-1,1] → 10 格方块条
   return bar;
 }
 
+// App Store 式折叠（HIG 截断铁律的正面解：数据全文保留，折叠只是显示
+// 决策——超过 maxLines 才出现底部渐隐 + 「展开」按钮，展开就地动画）。
+// 2026-11-29 苹果化：此前 card-now 截 200 字 / 每段截 60 字且无展开口子，
+// 用户看到的就是「文字被移除」。
+function makeCollapsible(box, maxLines) {
+  if (box._foldBtn) { box._foldBtn.remove(); box._foldBtn = null; }   // 重开弹窗别叠旧按钮
+  box.classList.remove("folded", "unfolded");
+  box.style.maxHeight = "";
+  const lh = parseFloat(getComputedStyle(box).lineHeight) || 20;
+  const collapsed = Math.round(lh * maxLines);
+  if (box.scrollHeight <= collapsed + lh) return;    // 放得下：不装（按钮只在超长时出现）
+  box.classList.add("folded");
+  box.style.maxHeight = collapsed + "px";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "fold-btn";
+  btn.textContent = "展开";
+  btn.addEventListener("click", () => {
+    const open = box.classList.toggle("unfolded");
+    btn.textContent = open ? "收起" : "展开";
+    box.style.maxHeight = open ? box.scrollHeight + "px" : collapsed + "px";
+  });
+  box.after(btn);
+  box._foldBtn = btn;
+}
+
+// 成长面板分组披露（HIG 渐进披露）：节标题可点，次要节默认收起
+function makeSectionCollapsible(sec, collapsed) {
+  const h = sec.querySelector("h3");
+  const bodyDiv = document.createElement("div");
+  bodyDiv.className = "grow-body";
+  while (h.nextSibling) bodyDiv.appendChild(h.nextSibling);
+  sec.appendChild(bodyDiv);
+  sec.classList.add("fold-sec");
+  if (!collapsed) sec.classList.add("open");
+  h.addEventListener("click", () => sec.classList.toggle("open"));
+}
+
+// ---------- 弹窗 sheet 化（iOS sheet 语义，2026-11-29 苹果化）----------
+// 旧式 hidden 硬切零过渡；mask 现在恒在 DOM（opacity + pointer-events 控
+// 显隐），.open 进出场由 --ease-spring 驱动；补上苹果 sheet 的标配：遮罩
+// 点击关闭 + Esc 关最上层（此前两者都没有，只能找 ✕）。.mask[hidden] 规
+// 则保留作安全网（ARCHITECTURE 约定：写了 display 的盒子自带 [hidden]）。
+const MASK_IDS = ["cardMask", "tuneMask", "growMask", "memMask", "mask"];  // 后开在上
+function openMask(id) { $(id).classList.add("open"); }
+function closeMask(id) { $(id).classList.remove("open"); }
+function maskOpen(id) { return $(id).classList.contains("open"); }
+for (const id of MASK_IDS) {
+  $(id).addEventListener("click", (e) => { if (e.target === $(id)) closeMask(id); });
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  for (const id of MASK_IDS) if (maskOpen(id)) { closeMask(id); return; }
+});
+
+// grabber（sheet 把手）：桌面用点击代替拖拽，三档高度循环——iOS detent
+// 语义（默认 80vh / 全高 90vh / 紧凑 60vh）
+const DETENTS = ["", "detent-tall", "detent-half"];
+for (const id of ["memMask", "cardMask"]) {
+  const modal = $(id).querySelector(".modal");
+  const g = document.createElement("div");
+  g.className = "grabber";
+  g.title = "点一下切换高度（默认 / 全高 / 紧凑）";
+  g.addEventListener("click", () => {
+    const cur = DETENTS.findIndex((c) => c && modal.classList.contains(c));
+    const next = DETENTS[(cur + 1) % DETENTS.length];
+    modal.classList.remove(...DETENTS.filter(Boolean));
+    if (next) modal.classList.add(next);
+  });
+  modal.prepend(g);
+}
+
+// 滚动边缘效果（HIG scroll edge soft）：聊天内容滚过时顶栏边缘沉一分
+chatEl.addEventListener("scroll", () => {
+  document.querySelector(".topbar").classList.toggle("scrolled", chatEl.scrollTop > 4);
+}, { passive: true });
+
+// 通用 toast（控件层玻璃 + 弹簧滑入）：底部居中、到点自灭、可提前撤下。
+// 替代旧 cam-toast 单件与 alert()——同步 alert 会阻塞渲染线程，不苹果。
+function showToast(msg, ms = 4200) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.textContent = msg;
+  document.body.appendChild(t);
+  requestAnimationFrame(() => t.classList.add("in"));   // 下一帧再滑入，过渡才生效
+  const kill = () => { t.classList.remove("in"); setTimeout(() => t.remove(), 280); };
+  t._timer = setTimeout(kill, ms);
+  return t;
+}
+function dismissToast(t) {
+  if (!t) return;
+  clearTimeout(t._timer);
+  t.classList.remove("in");
+  setTimeout(() => t.remove(), 280);
+}
+
 async function openGrowth() {
-  $("growMask").hidden = false;
+  openMask("growMask");
   const body = $("growBody");
   let p;
   try {
@@ -889,11 +985,12 @@ async function openGrowth() {
       ? `出厂 ${f2(p.seed[k])} → 现在 ${f2(p.traits[k])} ${drift > 0 ? "↑" : "↓"}`
       : `出厂设定 ${f2(p.seed[k])}`;
     // 卡带来的份额单独标注（card_trait_sum 来自 directive 账本 source=card）
+    // f2 对正数自带「+」，这里别再加一个（曾渲染成「卡 ++0.22」）
     const cs = p.card_trait_sum && p.card_trait_sum[k];
     if (cs) {
       const tag = document.createElement("span");
       tag.className = "grow-tcard";
-      tag.textContent = `卡 ${cs > 0 ? "+" : ""}${f2(cs)}`;
+      tag.textContent = `卡 ${f2(cs)}`;
       tag.title = "人设卡带来的性格份额（撕卡会回收）";
       row.append(name, bar, note, tag);
     } else {
@@ -933,6 +1030,29 @@ async function openGrowth() {
   }
   body.appendChild(secC);
 
+  // 当前人设卡（第六本账）：面板此前从未展示卡本体（snapshot 一直返回
+  // p.card 但前端没读过）——补上苹果式的摘要 + 入口：字数 + 开头摘句，
+  // 「查看 / 更换」进人设卡弹窗（全文与分段在那里按渐进披露展开）。
+  if (p.card && p.card.n) {
+    const secCard = growSec("当前人设卡");
+    const excerpt = (p.card.leading
+      || (p.card.sections && p.card.sections[0] && p.card.sections[0].text)
+      || p.card.text || "").replace(/\s+/g, " ").slice(0, 48);
+    const info = document.createElement("div");
+    info.className = "grow-line";
+    info.textContent = p.card.n + " 字 · "
+      + (excerpt ? excerpt + (excerpt.length >= 48 ? "…" : "") : "（空卡）");
+    const crow = document.createElement("div");
+    crow.className = "modal-actions";
+    const cbtn = document.createElement("button");
+    cbtn.className = "ghost";
+    cbtn.textContent = "查看 / 更换";
+    cbtn.addEventListener("click", openCard);
+    crow.appendChild(cbtn);
+    secCard.append(info, crow);
+    body.appendChild(secCard);
+  }
+
   // 情绪底色：出厂基线 → 此刻基线（性格 + 昼夜节律——凌晨和傍晚不一样）
   if (p.mu_now) {
     const secM = growSec("情绪底色（性格定基调，昼夜节律微调）");
@@ -951,6 +1071,7 @@ async function openGrowth() {
       mlist.appendChild(row);
     });
     secM.appendChild(mlist);
+    makeSectionCollapsible(secM, true);   // 次要节默认收起（HIG 渐进披露）
     body.appendChild(secM);
   }
 
@@ -985,6 +1106,7 @@ async function openGrowth() {
   }
   sline.textContent = s;
   secS.appendChild(sline);
+  makeSectionCollapsible(secS, true);     // 次要节默认收起（HIG 渐进披露）
   body.appendChild(secS);
 
   // 自我叙事：他自己说出口的「我变了」
@@ -1026,7 +1148,7 @@ const TUNE_FNAME = { talkativeness: "话多话少", patience: "耐性", breadth:
 let tuneDraftId = "";
 
 function openTune(seed) {
-  $("tuneMask").hidden = false;
+  openMask("tuneMask");
   tuneStep(1);
   if (typeof seed === "string") $("tuneText").value = seed;
   tuneGuard();
@@ -1321,16 +1443,16 @@ $("btnClose").addEventListener("click", () => { $("mask").hidden = true; });
 $("btnSave").addEventListener("click", saveSettings);
 $("btnTest").addEventListener("click", testConn);
 $("btnMem").addEventListener("click", openMemories);
-$("btnMemClose").addEventListener("click", () => { $("memMask").hidden = true; });
+$("btnMemClose").addEventListener("click", () => { closeMask("memMask"); });
 $("btnGrowth").addEventListener("click", openGrowth);
-$("btnGrowClose").addEventListener("click", () => { $("growMask").hidden = true; });
+$("btnGrowClose").addEventListener("click", () => { closeMask("growMask"); });
 // 调教台：入口在成长面板底部（语义归属：结果是他变了，不是界面变了）
 $("btnTune").addEventListener("click", () => { openTune(); });
-$("btnTuneClose").addEventListener("click", () => { $("tuneMask").hidden = true; });
+$("btnTuneClose").addEventListener("click", () => { closeMask("tuneMask"); });
 $("btnTuneBack").addEventListener("click", () => { tuneStep(1); });
 $("btnTuneTry").addEventListener("click", tuneParse);
 $("btnTuneCommit").addEventListener("click", tuneCommit);
-$("btnTuneDone").addEventListener("click", () => { $("tuneMask").hidden = true; });
+$("btnTuneDone").addEventListener("click", () => { closeMask("tuneMask"); });
 $("tuneText").addEventListener("input", tuneGuard);
 
 // ---------- 人设卡：整段角色扮演底稿（第六本账） ----------
@@ -1339,7 +1461,7 @@ $("tuneText").addEventListener("input", tuneGuard);
 // 立即生效（下一轮 LLM 的 system prompt 就带上），随时撕掉恢复出厂。
 // 存 meta 键 persona_card——单张卡没有 append-only 诉求，覆盖即替换。
 function openCard() {
-  $("cardMask").hidden = false;
+  openMask("cardMask");
   cardStep(1);
   cardGuard();
   $("cardText").focus();
@@ -1357,7 +1479,9 @@ function cardGuard() {
   $("btnCardTry").disabled = t.trim().length === 0;
 }
 
-// 当前生效的卡（进面板就刷一次）
+// 当前生效的卡（进面板就刷一次）。2026-11-29 苹果化：全文渲染（后端
+// _sections 已不再截 60 字/丢前导），超长时 makeCollapsible 折叠——
+// 此前 slice(0,200) + 每段 60 字预览就是「文字移除」的病灶。
 async function cardNow() {
   const box = $("cardNow");
   box.textContent = "…";
@@ -1366,6 +1490,12 @@ async function cardNow() {
     const c = await r.json();
     if (!c) { box.textContent = "（没有生效的人设卡——他现在是出厂人格）"; return; }
     box.innerHTML = "";
+    if (c.leading) {
+      const lead = document.createElement("span");
+      lead.className = "card-sec";
+      lead.textContent = c.leading;
+      box.appendChild(lead);
+    }
     if (c.sections && c.sections.length) {
       for (const s of c.sections) {
         const sec = document.createElement("span");
@@ -1376,13 +1506,14 @@ async function cardNow() {
         sec.appendChild(document.createTextNode(s.text));
         box.appendChild(sec);
       }
-    } else {
-      box.textContent = (c.text || "").slice(0, 200);
+    } else if (!c.leading) {
+      box.textContent = c.text || "";
     }
     const meta = document.createElement("span");
     meta.className = "hint";
     meta.textContent = " ——" + c.n + " 字，下一轮对话起生效";
     box.appendChild(meta);
+    makeCollapsible(box, 8);   // 全文保留，超长才折叠（显示决策 ≠ 数据决策）
   } catch (e) { box.textContent = "（还没连上，稍后再看）"; }
 }
 
@@ -1404,7 +1535,8 @@ async function cardSet() {
       return;
     }
     if (res.error) { $("cardResult").textContent = "没收下这张卡，再试一次。"; return; }
-    // 成功：给确认页（他读懂了哪些字段）
+    // 成功：给确认页（他读懂了哪些字段——2026-11-29 起后端给全文与前导，
+    // 这里不再展示 60 字残段；长文用 .card-fread 普通文字色，可读性优先）
     const body = $("cardDraftBody");
     body.innerHTML = "";
     const head = document.createElement("div");
@@ -1413,17 +1545,19 @@ async function cardSet() {
       ? "换好了（替换了旧卡 " + res.prev_n + " 字）。下一轮对话起他就按这张卡来。"
       : "收好了。下一轮对话起他就按这张卡来。";
     body.appendChild(head);
-    for (const s of (res.sections || [])) {
+    const addRow = (label, text) => {
       const row = document.createElement("div");
-      row.className = "tune-row";
+      row.className = "card-fread";
       const k = document.createElement("span");
-      k.className = "tune-k"; k.textContent = "【" + s.key + "】";
+      k.className = "tune-k"; k.textContent = label;
       const v = document.createElement("span");
-      v.className = "tune-v"; v.textContent = s.text;
+      v.className = "card-v"; v.textContent = text;
       row.appendChild(k); row.appendChild(v);
       body.appendChild(row);
-    }
-    if (!(res.sections || []).length) {
+    };
+    if (res.leading) addRow("开场白", res.leading);
+    for (const s of (res.sections || [])) addRow("【" + s.key + "】", s.text);
+    if (!(res.sections || []).length && !res.leading) {
       const q = document.createElement("div");
       q.className = "tune-q";
       q.textContent = "原文会整段给他，他照着演（没有【】分段也能用）。";
@@ -1460,10 +1594,10 @@ async function cardClear() {
 }
 
 $("btnCard").addEventListener("click", openCard);
-$("btnCardClose").addEventListener("click", () => { $("cardMask").hidden = true; });
+$("btnCardClose").addEventListener("click", () => { closeMask("cardMask"); });
 $("btnCardTry").addEventListener("click", cardSet);
 $("btnCardClear").addEventListener("click", cardClear);
-$("btnCardDone").addEventListener("click", () => { $("cardMask").hidden = true; });
+$("btnCardDone").addEventListener("click", () => { closeMask("cardMask"); });
 $("cardText").addEventListener("input", cardGuard);
 
 // 主题选择器：六预设全开（2026-11-28 裁决：背景归用户——模型不再有背景工具；
@@ -1655,21 +1789,21 @@ $("fileAvatar").addEventListener("change", (e) => {
   const f = e.target.files[0];
   e.target.value = "";
   if (!f) return;
-  if (f.size > 25 * 1024 * 1024) { alert("图片太大——选一张 25MB 以内的"); return; }
+  if (f.size > 25 * 1024 * 1024) { showToast("图片太大——选一张 25MB 以内的"); return; }
   avatarFileToJpeg(f, async (uri) => {
-    if (!uri) { alert("这张图浏览器打不开，换一张 JPG / PNG 试试"); return; }
+    if (!uri) { showToast("这张图浏览器打不开，换一张 JPG / PNG 试试"); return; }
     try {
       const r = await fetch("/api/avatar", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ data: uri }),
       });
       const s = await r.json();
-      if (!s.ok) { alert("换头像失败：" + (s.error || "未知原因")); return; }
+      if (!s.ok) { showToast("换头像失败：" + (s.error || "未知原因")); return; }
       avatarV = Date.now();                // 抬版本：所有气泡的 img 重拉
       repaintAvatars();
       refreshState();                      // 拉到 avatar_img=1，顶栏跟着换
     } catch (err) {
-      alert("网络异常：" + err.message);
+      showToast("网络异常：" + err.message);
     }
   });
 });
@@ -1680,16 +1814,10 @@ $("fileAvatar").addEventListener("change", (e) => {
 // 出现，一次授权长期有效）——页面不再叠加确认（同步 confirm 会阻塞抓帧、
 // 吃掉后端的等待窗口）。帧只走内存：抓完立即停轨道（摄像头灯灭），后端
 // 不落盘，经历层只存描述。
-function camToast(show) {
-  let t = document.getElementById("camToast");
-  if (!t) {
-    t = document.createElement("div");
-    t.id = "camToast";
-    t.className = "cam-toast";
-    t.textContent = "📷 小星正在看一眼…";
-    document.body.appendChild(t);
-  }
-  t.hidden = !show;
+let camT = null;
+function camToast(show) {   // 「正在看一眼」角标：通用 toast 的 9 秒档（自灭兜底）
+  if (show) camT = showToast("📷 小星正在看一眼…", 9000);
+  else if (camT) { dismissToast(camT); camT = null; }
 }
 
 // Worker 定时器：后台/最小化窗口里 setTimeout 会被浏览器节流成分钟级，

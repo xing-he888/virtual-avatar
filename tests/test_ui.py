@@ -27,15 +27,33 @@ app = ChatServer(store_path=os.path.join(tmp, "t.db"), idle_seconds=0)
 print("\n[1] 默认 UI 配置：预设解析成 CSS 变量")
 cfg = app.ui_config()
 ok(cfg["avatar_emoji"] == "🙂" and cfg["background"] == "deepspace", "出厂默认")
-# 2026-11 二次改版契约（用户裁决：照 DeepSeek，纯白/纯黑）：每个预设是
-# 一套完整 token 主题成套下发；默认「简白」对标 DeepSeek 浅色（白底+蓝
-# 强调），「墨黑」对标深色；出厂头像色相为中性蓝 220。
-ok(cfg["vars"]["--bg-a"] == "#FFFFFF" and cfg["vars"]["--accent"] == "#4D6BFE",
-   "默认预设「简白」→ 纯白底 + DeepSeek 蓝",
+# 2026-11-29 苹果化重构契约（用户裁决：配色按苹果语义色彻底重做）：每个
+# 预设是一套完整 token 主题成套下发；默认「简白」= 苹果浅色口径（白底
+# #FFFFFF/#F5F5F7 灰阶 + systemBlue #007AFF），「墨黑」= 暗面 elevation
+# 阶梯 + systemBlue dark #0A84FF；表层面为半透明 rgba（控件层玻璃配方）。
+ok(cfg["vars"]["--bg-a"] == "#FFFFFF" and cfg["vars"]["--accent"] == "#007AFF",
+   "默认预设「简白」→ 苹果白 + systemBlue",
    "%s / %s" % (cfg["vars"]["--bg-a"], cfg["vars"]["--accent"]))
 ok(all(k in cfg["vars"] for k in ("--surface-top", "--bubble-user", "--text",
                                   "--dim", "--line", "--accent-ink", "--mask-bg")),
    "预设是完整主题（表面/气泡/文字/描边/遮罩成套）")
+ok(cfg["vars"]["--text"] == "#1D1D1F" and cfg["vars"]["--dim"] == "#6E6E73",
+   "浅面文字走苹果 label/secondaryLabel 灰阶",
+   "%s / %s" % (cfg["vars"]["--text"], cfg["vars"]["--dim"]))
+ink = app.ui_config()
+app.set_ui({"background": "ink"})
+ink = app.ui_config()
+ok(ink["vars"]["--bg-a"] == "#000000" and ink["vars"]["--accent"] == "#0A84FF"
+   and ink["vars"]["--panel"] == "#2C2C2E",
+   "「墨黑」= 苹果暗面 elevation + systemBlue dark",
+   "%s / %s / %s" % (ink["vars"]["--bg-a"], ink["vars"]["--accent"], ink["vars"]["--panel"]))
+neon = None
+app.set_ui({"background": "neon"})
+neon = app.ui_config()
+ok(neon["vars"]["--bg-a"] == "#000000" and neon["vars"]["--accent"] == "#FF375F",
+   "「蔷薇」转暗面 + 苹果 pink",
+   "%s / %s" % (neon["vars"]["--bg-a"], neon["vars"]["--accent"]))
+app.set_ui({"background": "deepspace"})   # 复位，别污染后面的默认断言
 # 2026-11-28 改版：avatar_hue/intensity 参数退役（氛围走 PAD 自动通道，
 # intensity 的 CSS 变量从来无人消费）；新增 avatar_svg（小星手绘头像）。
 ok(cfg["avatar_svg"] == "", "出厂无手绘头像（emoji 字符脸）")

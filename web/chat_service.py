@@ -369,32 +369,35 @@ class ChatServer:
     # 安全红线：工具参数只收枚举名和钳制数值，绝不收自由 CSS/HTML——
     # LLM 幻觉再离谱也注入不了页面。真值入 meta（ui_config），前端轮询
     # /api/state 带回应用：网页版/桌面版下一拍同步生效，重启保留。
-    # 2026-11 二次改版（用户裁决：照 DeepSeek 网页版，纯白/纯黑，不搞花活）：
-    # 每个预设是一套**完整 token 主题**（底色/表层面板/气泡/文字/描边/强调色
-    # 成套下发，前端 dumb-apply）——默认「简白」对标 DeepSeek 浅色，「墨黑」
-    # 对标深色，其余四个是白底换强调色的轻变体。键名全部不动（已存配置兼容）。
-    _LIGHT = dict(  # 浅色主题公共面（DeepSeek 浅色口径）
-        **{"--bg-a": "#FFFFFF", "--bg-b": "#FFFFFF",
-           "--surface-top": "#FFFFFF", "--bubble-ai": "#F7F8FA",
-           "--bubble-user": "#EBEEF5", "--panel": "#FFFFFF", "--panel2": "#F5F6F8",
-           "--text": "#26272B", "--dim": "#90959B", "--line": "#E6E8EB",
-           "--accent-ink": "#FFFFFF", "--mask-bg": "rgba(15, 18, 25, 0.45)"}
+    # 2026-11-29 苹果化重构（用户裁决：配色按苹果语义色彻底重做）：
+    # 每个预设仍是一套**完整 token 主题**（成套下发，前端 dumb-apply），
+    # 色值全换苹果系统色——明面灰阶走 #FFFFFF/#F5F5F7、文字 #1D1D1F/
+    # #6E6E73（苹果 label/secondaryLabel），暗面走 #000/#1C1C1E/#2C2C2E
+    # elevation 阶梯；表层面（--surface-top）改半透明 rgba 供控件层玻璃
+    # 配方（backdrop-filter）起作用。键名全部不动（已存配置兼容），
+    # 六预设 = 明暗面 × 苹果系统色 accent：blue/teal/orange/pink。
+    _LIGHT = dict(  # 浅色主题公共面（苹果 light 口径）
+        **{"--bg-a": "#FFFFFF", "--bg-b": "#F5F5F7",
+           "--surface-top": "rgba(255, 255, 255, 0.78)", "--bubble-ai": "#F2F2F7",
+           "--bubble-user": "#E9E9EB", "--panel": "#FFFFFF", "--panel2": "#F2F2F7",
+           "--text": "#1D1D1F", "--dim": "#6E6E73", "--line": "rgba(0, 0, 0, 0.08)",
+           "--accent-ink": "#FFFFFF", "--mask-bg": "rgba(0, 0, 0, 0.35)"}
     )
-    _DARK = dict(   # 深色主题公共面（DeepSeek 深色口径）
-        **{"--bg-a": "#171719", "--bg-b": "#171719",
-           "--surface-top": "#1D1D20", "--bubble-ai": "#232327",
-           "--bubble-user": "#2B2B31", "--panel": "#1E1E21", "--panel2": "#26262B",
-           "--text": "#E8EAED", "--dim": "#9BA0A6", "--line": "#2E2E33",
-           "--accent-ink": "#FFFFFF", "--mask-bg": "rgba(0, 0, 0, 0.55)"}
+    _DARK = dict(   # 深色主题公共面（苹果 dark elevation 口径）
+        **{"--bg-a": "#000000", "--bg-b": "#1C1C1E",
+           "--surface-top": "rgba(44, 44, 46, 0.72)", "--bubble-ai": "#2C2C2E",
+           "--bubble-user": "#3A3A3C", "--panel": "#2C2C2E", "--panel2": "#3A3A3C",
+           "--text": "#F5F5F7", "--dim": "#98989D", "--line": "rgba(255, 255, 255, 0.10)",
+           "--accent-ink": "#FFFFFF", "--mask-bg": "rgba(0, 0, 0, 0.50)"}
     )
     UI_BACKGROUNDS = {
-        "deepspace": dict(name="简白", vars={**_LIGHT, "--accent": "#4D6BFE"}),
-        "ink":       dict(name="墨黑", vars={**_DARK, "--accent": "#6B84FF"}),
-        "aurora":    dict(name="极光", vars={**_LIGHT, "--accent": "#0E9F82"}),
-        "sunrise":   dict(name="暖阳", vars={**_LIGHT, "--accent": "#D97A2B"}),
-        "mist":      dict(name="晨雾", vars={**_LIGHT, "--bg-b": "#F4F6FA",
-                                             "--accent": "#3E6FD9"}),
-        "neon":      dict(name="蔷薇", vars={**_LIGHT, "--accent": "#D4527A"}),
+        "deepspace": dict(name="简白", vars={**_LIGHT, "--accent": "#007AFF"}),
+        "ink":       dict(name="墨黑", vars={**_DARK, "--accent": "#0A84FF"}),
+        "aurora":    dict(name="极光", vars={**_LIGHT, "--accent": "#0090A8"}),
+        "sunrise":   dict(name="暖阳", vars={**_LIGHT, "--accent": "#E08600"}),
+        "mist":      dict(name="晨雾", vars={**_LIGHT, "--bg-b": "#EEF1F5",
+                                             "--accent": "#0071E3"}),
+        "neon":      dict(name="蔷薇", vars={**_DARK, "--accent": "#FF375F"}),
     }
     UI_DEFAULTS = dict(avatar_emoji="🙂", avatar_svg="", background="deepspace",
                        mood_glow=0.5, star_density=0.5,

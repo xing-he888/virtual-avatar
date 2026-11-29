@@ -68,6 +68,7 @@
   --shadow-panel: 0 16px 40px rgba(0, 0, 0, 0.22);
   --shadow-menu: 0 8px 28px rgba(0, 0, 0, 0.16);
   --shadow-toast: 0 4px 16px rgba(0, 0, 0, 0.14);
+  --shadow-float: 0 8px 30px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -78,8 +79,10 @@ body {
   background: linear-gradient(165deg, var(--bg-a), var(--bg-b)) fixed;
 }
 .app { display: flex; height: 100%; }
+/* 侧栏是悬浮覆盖层（fixed）：聊天列永不参与侧栏收放的重排——内容与
+   悬浮输入框在收/展全程位置钉死（苹果语义：内容从玻璃侧栏底下穿过） */
 .main {
-  flex: 1; min-width: 0; max-width: 760px; margin: 0 auto;
+  flex: 1; min-width: 0;
   display: flex; flex-direction: column; height: 100%;
 }
 
@@ -90,7 +93,8 @@ body {
    收起态图标悬停有浮层提示（data-tip，走 ::before——::after 已被按压
    高光占用）。状态记 localStorage，跨会话保持。 */
 .side {
-  width: 208px; flex: none; display: flex; flex-direction: column;
+  position: fixed; left: 0; top: 0; bottom: 0; z-index: 40;
+  width: 208px; display: flex; flex-direction: column;
   background: var(--surface-top, rgba(255, 255, 255, 0.78));
   backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
   -webkit-backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
@@ -267,7 +271,11 @@ body {
 .bg-menu button.on { color: var(--accent); font-weight: 600; }
 
 /* ---------- 消息（AI 无气泡铺底，用户浅灰气泡） ---------- */
-.chat { flex: 1; overflow-y: auto; padding: 22px 18px; display: flex; flex-direction: column; gap: 18px; }
+.chat {
+  flex: 1; overflow-y: auto; width: 100%; max-width: 760px; margin: 0 auto;
+  padding: 22px 18px 120px;   /* 底部留白给悬浮胶囊，末条消息不被盖住 */
+  display: flex; flex-direction: column; gap: 18px;
+}
 .chat::-webkit-scrollbar { width: 8px; }
 .chat::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
 .chat::-webkit-scrollbar-track { background: transparent; }
@@ -317,23 +325,26 @@ body {
 .cursor { display: inline-block; width: 7px; height: 1em; background: var(--text);
   vertical-align: text-bottom; animation: blink 1s infinite; }
 
-/* ---------- 输入区（控件层玻璃：整块圆角输入壳，按钮在壳内） ---------- */
+/* ---------- 输入区（悬浮胶囊：无底板，fixed 锚视口中轴）----------
+   底板矩形已删（用户裁决：只要椭圆输入框，做成悬浮效果）。fixed 锚
+   50vw + 侧栏改悬浮覆盖层 ⇒ 侧栏收/展全程输入框位置钉死不动。 */
 .composer {
-  padding: 10px 18px 6px;
-  background: var(--surface-top);
-  backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
-  -webkit-backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
+  position: fixed; bottom: 34px; left: 50vw; transform: translateX(-50%);
+  width: min(712px, 92vw); z-index: 5; padding: 0;
+  display: flex; flex-direction: column;
 }
 .composer-row {
   display: flex; align-items: flex-end; gap: 8px;
   border: 1px solid var(--line); border-radius: 22px;
   background: var(--panel);
   padding: 6px 8px 6px 6px;
+  box-shadow: var(--shadow-float, 0 8px 30px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06));
   transition: border-color var(--dur-fast, 0.18s), box-shadow var(--dur-fast, 0.18s);
 }
 .composer-row:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: var(--shadow-float, 0 8px 30px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06)),
+              0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .composer textarea {
   flex: 1; resize: none; background: transparent; color: var(--text);
@@ -563,8 +574,8 @@ body {
   .side .who-text, .side .dial-box, .side .s-label { display: none; }
   .side-head { padding: 12px 0 8px; display: flex; justify-content: center; }
   .who { gap: 0; }
-  .composer { padding: 8px 12px 4px; }
-  .chat { padding: 16px 12px; }
+  .composer { width: 92vw; bottom: 24px; }
+  .chat { padding: 16px 12px 110px; }
   .msg { max-width: 92%; }
 }
 

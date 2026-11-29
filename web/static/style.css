@@ -381,7 +381,10 @@ body {
   border-radius: 24px;   /* 内缘朝聊天列倒圆（squircle 见 @supports） */
   transition: transform 0.32s var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
-.detail.closed { transform: translateX(100%); }
+.detail.closed {
+  /* 多滑 12px = right 内缩量：面板连边框整体退出视口，不留残缘 */
+  transform: translateX(calc(100% + 12px));
+}
 .detail-head { padding: 16px 48px 10px 18px; flex: none; }
 .detail-title { font-size: var(--fs-caption, 12px); color: var(--dim); }
 /* 三条分栏：栏目标题左对齐，内容居中（分隔线 + 左题中物的苹果分组节奏） */

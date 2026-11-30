@@ -20,6 +20,13 @@ web/api_settings.local.json
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ---- 编辑器工作目录：ZCode 的插件配置与会话计划，属工具私有，不进库 ----
+.zcode/
+
+# ---- 归档文档：调研/会话总结属个人笔记，不进库（用户 2026-11-30 裁决）----
+苹果设计体系学习总结.md
+会话总结_*.md
 .venv/
 venv/
 .vscode/

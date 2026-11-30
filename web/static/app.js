@@ -1057,6 +1057,124 @@ function sideTipHide() {
   sideTip.hidden = true;
 }
 
+// ---------- 缩放让位（2026-11-30 用户裁决：窄窗平滑只留关键信息）----------
+// 侧栏和右栏是 fixed 覆盖层，不参与 .main 布局，所以内容列永远按 100vw
+// 算尺寸 —— 窗口一窄就直接钻到面板底下（用户实测 880px 时 hero 标题被
+// 导航栏裁掉左半）。这里把两条轨道的真实占位写进 --rail-l / --rail-r，
+// CSS 在使用点取 max 让位；左右取同一个 max ⇒ 内容盒中心恒为 50vw ⇒
+// .composer 的 left:50vw 与 .hero 的居中锚点一个字都不用改。
+// 四级判据刻意分开，混用会变成反馈环（自动收栏让可用宽突增、内容撑回来，
+// 实测 860↔880 之间来回横跳）：
+//   ⓪ 窗口宽 → 两侧都展开时还装得下统计卡吗？装不下就先收两条栏（最高优先）
+//   ① 窗口宽 → 决定「右栏让不让位」
+//   ② 右栏让完后的可用宽 → 决定「侧栏收不收成图标轨」
+//   ③ 两边都让完的可用宽 → 决定内容阶梯 s1~s9
+// 手动状态优先：localStorage 有明确记录（"1"=收起 / ""=展开）就按记录来，
+// 只有从没动过（null）才自动。唯一的例外是 ⓪——内容连统计卡都装不下时，
+// 记录里的「展开」也不采用：这时按钮已经置灰（body.rail-locked），
+// 点也点不开，见 railLocked。
+const RAIL = { lOpen: 232, lIcon: 80, rOpen: 240, rShrink: 12 };
+const TINY_VW = 1180;      // 右栏自动让位阈值（12+216+12 在 1180 以下开始压内容）
+const NARROW_AVAIL = 520;  // 右栏让位后可用宽不足此值 → 侧栏收成 56px 图标轨
+// 统计卡（记忆 / 经历 / 心情）单行所需的 inner，实测 470 —— 和下面 s1 同源。
+// 用户 2026-11-30 裁决：卡被挤到装不下的时候，先把左右两条展开栏收起来，
+// 把宽度让给内容，而不是直接把卡隐掉。
+const CARD_MIN = 470;
+// 两栏都收到底之后还剩的内容宽（= 卡的「保底可用宽」）。
+// 判据必须是「两栏收起」，不能是「两栏展开」：卡显不显示看的是收起后的
+// 宽度，若用展开宽度判锁定，会留出一整段「卡还在、按钮却被隐了」的死区
+// （用户 2026-11-30 21:00 实测反馈：「再出现这个的时候也没有展开的标签」）。
+function shutInner(vw) {
+  return Math.min(600, vw * 0.94, vw - 2 * Math.max(RAIL.lIcon, RAIL.rShrink) - 24);
+}
+// 最近一次算出来的「视觉开合状态」。点击要用它而不是 classList —— 自动让位
+// 只加 body.tiny / body.narrow，不改 .closed / .collapsed，按 class 判断会
+// 出现「看着是收起的，点一下反而更收」。{ side: 已收成图标轨, detail: 已滑出 }
+let railShut = { side: false, detail: false };
+// 窄到「两条栏都收到底也装不下统计卡」时置真：展开按钮直接隐掉、不响应
+//（用户 2026-11-30「缩放到这样了他还是能展开」+「禁用的时候给隐藏掉让人看
+// 不到这个字，不需要弹提醒」）。判据只用窗口宽 ⇒ 不会和轨道互相反馈。
+let railLocked = false;
+function railManual(key) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === "1" ? true : v === "" ? false : null;   // null = 从没手动干预过
+  } catch (e) { return null; }                            // 隐私模式按自动处理
+}
+function updateRails() {
+  const vw = window.innerWidth;
+  const sideSaved = railManual("sideCollapsed");
+  const detailSaved = railManual("detailClosed");
+  // ⓪ 最高优先：用户 2026-11-30 裁决「在这个消失的时候关闭左右两边的展开
+  //    栏」—— 卡片的消失必须发生在两栏都收起之后，而不是靠隐卡片来解决拥挤。
+  //    锁定（隐两侧按钮）的判据是「两栏都收到底还剩多少」，不是「两栏都展开
+  //    还剩多少」：用展开宽会在 654~974 把两栏收起来 → 卡刚好装得下 → 卡显示，
+  //    但按钮因为是 forced 被隐掉，于是出现「卡在、展开标签没了」的死区
+  //    （用户 2026-11-30 21:00 截图反馈，CSS 宽约 672px 正落在死区里）。
+  //    用收到底的宽度：卡只要还在（inner≥470）按钮就一定在；卡真装不下
+  //    （vw<654）时按钮才隐，语义对齐用户原话。判据只用窗口宽 ⇒ 不和 ①② 结环。
+  railLocked = shutInner(vw) < CARD_MIN;
+  //    「强制收起」只在锁定带（连收到底都装不下卡）生效。654~974 这段不强制：
+  //    交给 ① ② 的正常自动判据（它们本来就会把两栏收起来），用户手动点开就
+  //    让他开 —— 卡会按 s1 让位、按钮仍在，随时能点回来，不会有「点了没反应」
+  //    的死结。真正无解的那段（<654）才锁。
+  const forced = railLocked;
+  // ① 右轨：手动记录优先，否则窄窗自动滑出
+  const rClosed = forced ? true : (detailSaved === null ? vw < TINY_VW : detailSaved);
+  const rRail = rClosed ? RAIL.rShrink : RAIL.rOpen;
+  // ② 左轨：判据是「右轨让完后的可用宽」，不是窗口宽
+  const rest = vw - 2 * Math.max(RAIL.lOpen, rRail);
+  const lIcon = forced ? true : (sideSaved === null ? rest < NARROW_AVAIL : sideSaved);
+  const lRail = lIcon ? RAIL.lIcon : RAIL.lOpen;
+  const root = document.documentElement.style;
+  root.setProperty("--rail-l", lRail + "px");
+  root.setProperty("--rail-r", rRail + "px");
+  // ③ 内容阶梯：必须用「内容盒实际宽度」判，不能用窗口宽也不能直接用
+  //    avail —— inner 还会被 94vw 和 600px 上限夹（CSS 三参 min 同式）。
+  //    实测：520px 窗口 avail=360 但 inner=336，副标题在 336 已折两行，
+  //    用 avail 判会漏掉这一档。
+  const avail = vw - 2 * Math.max(lRail, rRail);
+  const inner = Math.min(600, vw * 0.94, avail - 24);
+  const b = document.body.classList;
+  b.toggle("tiny", rClosed);
+  b.toggle("narrow", lIcon);
+  b.toggle("rail-locked", railLocked);   // 置灰两侧展开钮，见下
+  railShut = { side: lIcon, detail: rClosed };   // 供点击判据用（见声明处注释）
+  // 阈值全部来自逐像素实测（380→1440 每 20px 扫一遍，看折行/溢出/重叠）。
+  // 每个数字都是「该档位 chip 行实际需要的最小 inner」再加几像素余量：
+  //   三颗全称 228+102+102+2gap=456 · 三颗"继续上次"=330 · 三颗"继续"=302
+  //   resume 淡出后两颗=216 · 收紧内边距后两颗=176
+  //   副标题一行 350（inner≈340 时开始折两行，比 chip 更早折）
+  // 每档必须比下一档窄之后仍装得下，否则档位之间的空隙就会折行。
+  b.toggle("s1", inner < 470);   // 统计卡让位（3 格挤一排不划算，右栏有同数据）
+  b.toggle("s2", inner < 458);   // resume 文案 → "继续上次"
+  b.toggle("s3", inner < 356);   // 副标题让位（最先折行的文字，比 chip 早让）
+  b.toggle("s4", inner < 336);   // resume → "继续"
+  b.toggle("s5", inner < 308);   // resume 整颗淡出
+  b.toggle("s6", inner < 236);   // 日期行让位
+  b.toggle("s7", inner < 228);   // 余下两颗收紧内边距（102→82：82*2+2gap=188）
+  b.toggle("s8", inner < 252);   // 再收（→74）并缩缝到 8；头像改上下排（横排 64+18 加 28px 标题要 246 才不折）
+  b.toggle("s9", inner < 164);   // 手机竖屏兜底：两颗粒居中竖排
+
+  // 按钮语义跟「视觉上的开合」走，不跟 class 走：自动让位时 class 没变，
+  // 但面板已经滑出视口 / 侧栏已经是图标轨。沿用 class 会出现「看着是收起、
+  // 提示却写收起导航」的错位。用 getElementById 而非 btnSide/btnDetail ——
+  // 这两个 const 在下面才声明，初始化路径里 updateRails 会先跑到（TDZ）。
+  const bs = document.getElementById("btnSide");
+  const bd = document.getElementById("btnDetail");
+  const sideTipText = railLocked ? "窗口太窄，展开装不下" : lIcon ? "展开导航" : "收起导航";
+  const detTipText = railLocked ? "窗口太窄，展开装不下" : rClosed ? "展开情绪详情" : "收起情绪详情";
+  if (bs) {
+    bs.dataset.tip = sideTipText;
+    bs.setAttribute("aria-label", sideTipText);
+    bs.setAttribute("aria-disabled", railLocked ? "true" : "false");
+  }
+  if (bd) {
+    bd.setAttribute("aria-label", detTipText);
+    bd.setAttribute("aria-disabled", railLocked ? "true" : "false");
+  }
+}
+
 // ---------- 左侧导航栏收放（2026-11-29 布局重构）----------
 // 双相位编排（收起=字先隐→栏变窄；展开=栏先宽→字后现）全部由 CSS 的
 // transition-delay 分状态表达，这里只切 .collapsed 一个类。状态记
@@ -1070,8 +1188,17 @@ function applySide(collapsed) {
   btnSide.setAttribute("aria-label", tip);
   sideTipHide();
   try { localStorage.setItem("sideCollapsed", collapsed ? "1" : ""); } catch (e) { /* 隐私模式忽略 */ }
+  updateRails();   // 手动收/展也改写轨道占位（手动态优先，见 updateRails 上方注释）
 }
-btnSide.addEventListener("click", () => applySide(!sideNav.classList.contains("collapsed")));
+btnSide.addEventListener("click", () => {
+  // 窄到两条栏同时展开就装不下统计卡时，展开钮已被 CSS 隐掉并置
+  // pointer-events:none，鼠标点不到；这里只兜键盘回车/空格 —— 静默吞掉，
+  // 不弹提示（用户 2026-11-30「不需要弹那个提醒」）。
+  if (railLocked) return;
+  // 判据用 railShut 而不是 .collapsed —— 自动收成图标轨时 .collapsed 没被
+  // 置上，按 class 判断会算成「本来就没收」，点一下反而收得更狠。
+  applySide(!railShut.side);
+});
 try { if (localStorage.getItem("sideCollapsed") === "1") applySide(true); } catch (e) { /* 同上 */ }
 
 // ---------- 右侧详情栏（心情 / 记忆计数 / PAD 罗盘）----------
@@ -1083,12 +1210,28 @@ function applyDetail(closed) {
   detailPanel.classList.toggle("closed", closed);
   btnDetail.setAttribute("aria-label", closed ? "展开情绪详情" : "收起情绪详情");
   try { localStorage.setItem("detailClosed", closed ? "1" : ""); } catch (e) { /* 隐私模式忽略 */ }
+  updateRails();   // 右栏开合改变右轨占位
 }
-btnDetail.addEventListener("click", () => applyDetail(!detailPanel.classList.contains("closed")));
+btnDetail.addEventListener("click", () => {
+  if (railLocked) return;   // 同上：CSS 已隐掉并禁用指针，这里兜键盘，静默
+  // 同 btnSide：自动让位只加 body.tiny，不改 .closed，按 class 判断会反过来。
+  applyDetail(!railShut.detail);
+});
 try {
   const savedDetail = localStorage.getItem("detailClosed");
   if (savedDetail === "1" || (savedDetail === null && window.innerWidth < 960)) applyDetail(true);
 } catch (e) { /* 同上 */ }
+
+// 缩放：一帧内多次 resize 只算一次（拖窗口会连发几十个事件，逐次写 CSS
+// 变量会触发几十次布局）。两个 apply 已经在初始化时各自调过一次
+// updateRails，这里只补首帧之后的持续监听。
+let railRaf = 0;
+window.addEventListener("resize", () => {
+  if (railRaf) return;
+  railRaf = requestAnimationFrame(() => { railRaf = 0; updateRails(); });
+});
+updateRails();   // 首帧兜底：两个 apply 可能都没走（状态全是默认值时）
+
 for (const el of document.querySelectorAll(".side .gear, .side .side-toggle")) {
   el.addEventListener("mouseenter", () => sideTipShow(el));
   el.addEventListener("mouseleave", sideTipHide);

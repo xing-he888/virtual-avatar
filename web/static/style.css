@@ -39,6 +39,16 @@
   --mood-hue: 45;       /* 由 JS 随效价改写（琥珀↔冷蓝）：光球底色/描边/辉光全跟它 */
   --mood-glow: 0.25;    /* 由 JS 随唤醒×增益改写 */
 
+  /* —— 两侧轨道占位（用户实测 2026-11-30：窄窗时侧栏/右栏是 fixed 浮层，
+     内容按 100vw 定尺寸 ⇒ 缩窗直接被压住）——
+     展开 = 12 边距 + 208 栏宽 + 12 缝 = 232；收起 = 12 + 56 + 12 = 80；
+     右栏展开 = 12 + 216 + 12 = 240，滑出视口后只剩 12。
+     消费者必须在使用点写 max(var(--rail-l), var(--rail-r))（等宽 ⇒ 内容盒
+     中心恒等于 50vw ⇒ composer 的 left:50vw 与 hero 居中锚点无需改）；
+     切勿在 :root 预先算成字面量——CSS 变量惰性求值只对使用点生效。 */
+  --rail-l: 232px;
+  --rail-r: 240px;
+
   /* —— 材料（glass 只给控件层；内容层用 --panel 偏实底）—— */
   --blur-control: blur(20px) saturate(1.5);
 
@@ -80,10 +90,17 @@ body {
 }
 .app { display: flex; height: 100%; }
 /* 侧栏是悬浮覆盖层（fixed）：聊天列永不参与侧栏收放的重排——内容与
-   悬浮输入框在收/展全程位置钉死（苹果语义：内容从玻璃侧栏底下穿过） */
+   悬浮输入框在收/展全程位置钉死（苹果语义：内容从玻璃侧栏底下穿过）。
+   但窄窗时"从底下穿过"会变成"被压住"，故 .main 让出两侧轨道占位
+   （--rail-l/--rail-r 由 app.js updateRails 改写；左右取同一 max ⇒
+   内容盒中心恒等于 50vw，composer 的 left:50vw 与 hero 居中不用动）。 */
 .main {
   flex: 1; min-width: 0;
   display: flex; flex-direction: column; height: 100%;
+  padding-left: max(var(--rail-l, 232px), var(--rail-r, 240px));
+  padding-right: max(var(--rail-l, 232px), var(--rail-r, 240px));
+  transition: padding-left var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)),
+              padding-right var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 
 /* ---------- 左侧导航栏（苹果 sidebar：玻璃导航层，可收起成图标轨）----------
@@ -255,9 +272,11 @@ body {
 }
 .hero.on { opacity: 1; transform: none; }
 .hero-inner {
-  width: min(600px, 94vw);
+  width: min(600px, 94vw,
+             calc(100vw - 2 * max(var(--rail-l, 232px), var(--rail-r, 240px)) - 24px));
   display: flex; flex-direction: column; gap: 32px;
   pointer-events: auto;
+  transition: width var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .hero-date { font-size: var(--fs-note, 13px); color: var(--dim, #6E6E73); }
 .hero-head { display: flex; align-items: center; gap: 18px; }
@@ -309,6 +328,103 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .hero { transition: none; }
 }
+
+/* ---------- 空态首页的内容阶梯（窄窗平滑只留关键信息，用户裁决 2026-11-30）----------
+   档位由 app.js updateRails() 按「内容盒实际可用宽度」切换（不是窗口宽，
+   否则自动收侧栏会让可用宽突增、内容撑回来，两值互为反馈环会横跳）。
+   隐藏一律 opacity + max-height + overflow —— 不用 display:none，否则跨
+   档位会跳，违反 11-29 定下的「几何钉死、文字纯淡入淡出」纪律。
+   取舍依据：统计卡(记忆/经历/心情)与右侧详情栏、副标题三处数据重复，
+   故先让它们；标题与三颗 chip 是真入口，留到最后。 */
+.hero-stats, .hero-sub, .hero-date, #chipResume {
+  transition: opacity var(--dur-med, 0.45s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+              max-height var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)),
+              max-width var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)),
+              padding var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)),
+              margin var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
+}
+/* s1：统计卡让位（右栏有同一份数据）。border-width 也要归零——只压
+   max-height 会留下 2px 的上下一对边框，缩到底反倒成一条突兀的细线 */
+body.s1 .hero-stats {
+  opacity: 0; max-height: 0; padding: 0; margin: 0;
+  border-width: 0; overflow: hidden;
+}
+/* s2/s4：resume 卡文案降级（原文案 228px，两档降到 102/74px；文本仍在 DOM 里
+   供读屏，::after 只负责显示更短的样子） */
+body.s2 #chipResume { font-size: 0; }
+body.s2 #chipResume::after { content: "继续上次"; font-size: 14px; }
+body.s4 #chipResume { font-size: 0; }
+body.s4 #chipResume::after { content: "继续"; font-size: 14px; }
+/* s3：副标题让位（「今天心情不错，记了 0 条…」与统计卡重复；统计卡在 s1
+   已隐、这里再跟上，免得留一句悬空的抒情）。它一行要 350px，是全页最先
+   折行的文字，比 chip 更早让 */
+body.s3 .hero-sub { opacity: 0; max-height: 0; margin: 0; overflow: hidden; }
+/* s5：resume 整颗淡出（"继续"版也要 302px，再窄就只剩气泡边框，不如不留）。
+   用 max-width 收而不是 display:none —— 跨档位要能平滑回弹。
+   ::after 必须 content:none，min-height 必须归零：降级文案是伪元素撑的，
+   留着它这颗粒在 s9 竖排（flex column）方向仍占 20px 高，一行变三行。 */
+body.s5 #chipResume {
+  opacity: 0; max-width: 0; max-height: 0; min-height: 0; line-height: 0;
+  padding: 0; margin: 0;
+  border-width: 0; overflow: hidden; pointer-events: none;
+}
+body.s5 #chipResume::after { content: none; }
+/* s6：日期行让位（最后一行纯装饰） */
+body.s6 .hero-date { opacity: 0; max-height: 0; overflow: hidden; }
+/* s7：两颗 chip 内边距收紧（10px 22px → 10px 12px，单颗 102→82）——resume
+   淡出后它仍占着一个 gap 槽位，剩两颗加两道缝共 176px，比 inner 早一步折 */
+body.s7 .hero-chip { padding-left: 12px; padding-right: 12px; }
+/* s8：再收一档（102→74）+ 缝 12→8，把「两颗一行」的下限压到 inner 156。
+   再窄（320~360 这种手机竖屏）就交给 s9 竖排——那档最多两颗，居中竖排
+   并不难看，比硬折成 2+1 的锯齿边整齐。 */
+body.s8 .hero-chip { padding-left: 8px; padding-right: 8px; }
+body.s8 .hero-chips { gap: 8px; }
+body.s9 .hero-chips { flex-direction: column; align-items: center; gap: 8px; }
+/* s8/s9：极窄时头像与标题改上下排（横排下标题被挤成「下午/好，/小星」三行竖条，
+   纯属浪费宽度）。s9 顺手把标题从 28px 降到 24px——320 窗口一行只装 4 字，
+   28px 就必然折两行。 */
+body.s8 .hero-head {
+  flex-direction: column; align-items: center;
+  text-align: center; gap: 14px;
+}
+body.s9 .hero-head { gap: 12px; }
+/* 320~340 窗口 inner 只有 136~156px，24px 的「下午好，小星」要 144px，
+   正好卡在折行线上（截图里变成「下午好，小 / 星」）。22px×6 字=132px 可单行 */
+body.s9 .hero-title { font-size: 22px; letter-spacing: 0.01em; }
+/* s9 的 chip 竖排后，resume 虽然已经是 0×0，仍占 flex 列的一个槽位（多两道
+   8px 缝）。position:absolute 把它彻底移出流——此时它本就不可见，不会跳。 */
+body.s9 #chipResume { position: absolute; visibility: hidden; }
+/* 极窄时对称留白太吃亏：右侧详情栏已滑出只剩 12px，左侧图标轨却要 80px，
+   composer 被压到 144px 宽（placeholder 折两行）。s9 起把 composer 重新锚到
+   「左轨右缘 ~ 右边 12px」这段的真实中点，宽度按真实可用算。 */
+body.s9 .composer {
+  left: calc(50vw + 34px);
+  width: min(712px, calc(100vw - 96px));
+}
+
+/* 自动让位相位：右栏滑出（tiny）、侧栏收成图标轨（narrow）。只切几何与
+   文字透明度，与 .detail.closed / .side.collapsed 的手动状态互不覆盖——
+   手动状态用 inline 类，自动态挂在 body 上，优先级靠选择器长度控制。 */
+body.tiny .detail { transform: translateX(calc(100% + 12px)); }
+body.narrow .side { width: 56px; }
+body.narrow .side .who-text,
+body.narrow .side .s-label,
+body.narrow .side .dial-box { opacity: 0; pointer-events: none; }
+/* 锁定相位：窄到「两条栏都收到底也装不下统计卡」（阈值在 app.js shutInner）。
+   判据必须取「收到底」的宽度而不是「都展开」的宽度，否则会留出一整段
+   「卡还在、按钮却隐了」的死区（654~974，用户 2026-11-30 截图就是这个）。
+   用户 2026-11-30「缩放到这样了他还是能展开」→ 这段宽度里两侧展开钮直接
+   隐掉，不留置灰残影（半透明的孤立箭头 / 胶囊反而像坏掉的控件）。
+   几何钉死：只淡出内容，按钮盒尺寸不变，解锁时零位移。
+   胶囊文字同步归零，否则 hero-on 的 max-width:130px 会留下一条看不见的
+   宽可点区。 */
+body.rail-locked .detail-toggle,
+body.rail-locked .side-toggle { opacity: 0; pointer-events: none; }
+/* 选择器写成三类别（0,3,1）压过 body.hero-on .dt-label（0,2,1）——
+   那一档在后面，同权重会被它改回 max-width:130px。 */
+body.rail-locked .detail-toggle .dt-label { max-width: 0; opacity: 0; margin-left: 0; }
+body.rail-locked .detail-toggle:hover,
+body.rail-locked .side-toggle:hover { color: var(--dim); background: transparent; }
 .msg { display: flex; gap: 10px; max-width: 86%; }
 .msg.user { align-self: flex-end; flex-direction: row-reverse; }
 .msg.user .avatar { display: none; }
@@ -360,8 +476,12 @@ body {
    50vw + 侧栏改悬浮覆盖层 ⇒ 侧栏收/展全程输入框位置钉死不动。 */
 .composer {
   position: fixed; bottom: 20px; left: 50vw; transform: translateX(-50%);
-  width: min(712px, 92vw); z-index: 5; padding: 0;
+  /* 第三个 min 项：窄窗时不钻到侧栏/右栏底下（--rail 由 app.js 改写） */
+  width: min(712px, 92vw,
+             calc(100vw - 2 * max(var(--rail-l, 232px), var(--rail-r, 240px)) - 16px));
+  z-index: 5; padding: 0;
   display: flex; flex-direction: column;
+  transition: width var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .composer-row {
   display: flex; align-items: flex-end; gap: 8px;
@@ -667,11 +787,9 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 
 /* ---------- 小屏 ---------- */
 @media (max-width: 640px) {
-  .side, .side.collapsed { width: 56px; }   /* 小屏恒为图标轨（不做双相位） */
-  .side .who-text, .side .dial-box, .side .s-label { display: none; }
-  .side-head { padding: 12px 0 8px; display: flex; justify-content: center; }
-  .who { gap: 0; }
-  .composer { width: 92vw; bottom: 16px; }
+  /* 侧栏恒为图标轨的样式已上提到 body.narrow（app.js updateRails 统一
+     判定，见「内容阶梯」区块）——此处只保留纯版式项，避免两套断点打架 */
+  .composer { bottom: 16px; }
   .chat { padding: 16px 12px 110px; }
   .msg { max-width: 92%; }
 }

@@ -841,6 +841,37 @@ async function openMemories() {
   }
 }
 
+// ---------- 撤回按钮的武装态 ----------
+// 全局面板里最多只有一个按钮处于「确定撤回？」，避免连点两行时两处都红着，
+// 也避免用户以为已经在撤回。超时 / 点别处 / 面板重绘，一律还原。
+let _retractArmed = null;
+let _retractTimer = 0;
+
+function disarmRetract(btn) {
+  if (!btn || _retractArmed !== btn) return;
+  clearTimeout(_retractTimer);
+  _retractTimer = 0;
+  _retractArmed = null;
+  btn.textContent = "撤回";
+  btn.classList.remove("danger-armed");
+}
+
+function isRetractArmed(btn) { return _retractArmed === btn; }
+
+function armRetract(btn) {
+  disarmRetract(_retractArmed);          // 先把上一颗还原
+  _retractArmed = btn;
+  btn.textContent = "确定撤回？";
+  btn.classList.add("danger-armed");
+  _retractTimer = setTimeout(() => disarmRetract(btn), 3000);
+}
+
+// 点面板里任何别的地方（含遮罩、其他行）都解除武装。冒泡阶段监听 +
+// 按钮自己 stopPropagation，才能区分「点它自己」和「点别处」。
+document.addEventListener("click", () => {
+  if (_retractArmed && document.body.contains(_retractArmed)) disarmRetract(_retractArmed);
+});
+
 function memRow(m) {
   const row = document.createElement("div");
   row.className = "mem-row" + (m.status !== "active" ? " dimmed" : "");
@@ -871,12 +902,38 @@ function memRow(m) {
   const btnRetract = document.createElement("button");
   btnRetract.className = "ghost";
   btnRetract.textContent = "撤回";
-  btnRetract.onclick = async () => {
-    if (!confirm(`撤回「${m.entity}.${m.predicate} = ${m.value}」？\n从此小星不再提起这条（原话仍在经历层留底）。`)) return; // eslint-disable-line
-    await fetch("/api/forget", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fact_id: m.fact_id }),
-    });
+  // 双击确认，不用 confirm()：2026-11-21 用户实测 + 2026-12-01 复测，原生
+  // confirm 在微信内置浏览器/无头/扩展注入页会被静默拒掉返回 false——点了
+  // 按钮什么都不发生（不是"点了没反应"的错觉，是服务端一个请求都没发）。
+  // 与「清空聊天窗口」同一套武装态：第一击把按钮变成红色「确定撤回？」，
+  // 3 秒内再点一次才真的发请求；点别处/超时自动还原。
+  const dis = () => disarmRetract(btnRetract);
+  btnRetract.onclick = async (e) => {
+    e.stopPropagation();        // 别让本次点击冒到 document 上把自己解除武装
+    if (!isRetractArmed(btnRetract)) {
+      armRetract(btnRetract);
+      btnRetract.title = `撤回「${m.entity}.${m.predicate} = ${m.value}」——从此小星不再提起这条（原话仍在经历层留底）`;
+      return;
+    }
+    dis();
+    btnRetract.disabled = true;
+    btnRetract.textContent = "撤回中…";
+    try {
+      const r = await fetch("/api/forget", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fact_id: m.fact_id }),
+      });
+      const s = await r.json();
+      // ok=false 只有两种：这条已经被撤过/不存在。都算"目的已达到"，但
+      // 说明面板是旧的，重新拉一遍即可——不弹错误打扰。
+      if (!s.ok && !s.retracted) showToast("这条已经不在记忆里了，刷新看看");
+    } catch (e) {
+      showToast("撤回失败：" + (e.message || "网络异常"));
+      btnRetract.disabled = false;
+      btnRetract.textContent = "撤回";
+      btnRetract.classList.remove("danger-armed");
+      return;
+    }
     openMemories();
     refreshState();
   };
@@ -1033,6 +1090,24 @@ sideTip.className = "side-tip";
 sideTip.hidden = true;
 document.body.appendChild(sideTip);
 let sideTipFor = null;
+// 浮动层统一钳位：fixed 定位的左/上坐标是**布局视口**坐标系，页面一缩放
+// （visualViewport.scale > 1 / offset 非 0）布局坐标就可能落在眼前可视矩形
+// 之外——菜单、提示条会被推到屏幕外，用户点开看不着（2026-12-01 用户实测：
+// 「别的能点开的都是这样，缩放的时候会出现这个情况」）。
+// 返回布局坐标系里安全的位置，保证元素整个落在可视矩形内。
+function vvBox() {
+  const vv = window.visualViewport;
+  return vv
+    ? { l: vv.offsetLeft, t: vv.offsetTop, w: vv.width, h: vv.height }
+    : { l: 0, t: 0, w: window.innerWidth, h: window.innerHeight };
+}
+function clampFloat(el, left, top, pad = 8) {
+  const v = vvBox();
+  const w = el.offsetWidth, h = el.offsetHeight;
+  const x = Math.max(v.l + pad, Math.min(left, v.l + v.w - w - pad));
+  const y = Math.max(v.t + pad, Math.min(top, v.t + v.h - h - pad));
+  return { x, y };
+}
 function sideTipShow(el) {
   if (!sideNav.classList.contains("collapsed")) return;
   const tip = el.dataset.tip;
@@ -1042,8 +1117,15 @@ function sideTipShow(el) {
   sideTip.style.opacity = "0";
   sideTip.style.transform = "translateY(-50%) translateX(-6px)";
   const r = el.getBoundingClientRect();
-  sideTip.style.left = r.right + 14 + "px";
-  sideTip.style.top = r.top + r.height / 2 + "px";
+  // translateY(-50%)：视觉上下边界是 top∓h/2，钳位要按这个算
+  const h = sideTip.offsetHeight;
+  const v = vvBox();
+  let left = r.right + 14;
+  let top = r.top + r.height / 2;
+  left = Math.max(v.l + 8, Math.min(left, v.l + v.w - sideTip.offsetWidth - 8));
+  top = Math.max(v.t + 8 + h / 2, Math.min(top, v.t + v.h - 8 - h / 2));
+  sideTip.style.left = left + "px";
+  sideTip.style.top = top + "px";
   requestAnimationFrame(() => {           // 下一帧滑入，过渡才生效
     if (sideTipFor === el) {
       sideTip.style.opacity = "1";
@@ -1231,6 +1313,43 @@ window.addEventListener("resize", () => {
   railRaf = requestAnimationFrame(() => { railRaf = 0; updateRails(); });
 });
 updateRails();   // 首帧兜底：两个 apply 可能都没走（状态全是默认值时）
+
+// 视口同步：把**可视视口**（visualViewport）写进 --vvw/--vvh/--vvx/--vvy，
+// 弹窗族拿它算宽高（style.css 的 .mask/.modal/.mem-modal/.tune-modal/
+// .card-modal）。为什么不用 vw/vh：那是布局视口，页面缩放（Cmd+/-、
+// 手机双指放大、浏览器缩放）或地址栏收放时它都不变，而用户眼前能看见
+// 的区域变了——2026-12-01 用户实测：缩放到可视宽 529px 时，弹窗还按
+// 布局宽 640px 铺，右边和底部直接被切掉。
+// scroll 也要听：放大后可视矩形可能停在非零偏移，遮罩得跟着挪，
+// 否则点关闭会落在视口外。
+function syncViewport() {
+  const vv = window.visualViewport;
+  const r = document.documentElement.style;
+  if (vv) {
+    r.setProperty("--vvw", vv.width + "px");
+    r.setProperty("--vvh", vv.height + "px");
+    r.setProperty("--vvx", vv.offsetLeft + "px");
+    r.setProperty("--vvy", vv.offsetTop + "px");
+  } else {                      // 老浏览器：退回布局视口，行为同旧版
+    r.setProperty("--vvw", window.innerWidth + "px");
+    r.setProperty("--vvh", window.innerHeight + "px");
+    r.setProperty("--vvx", "0px");
+    r.setProperty("--vvy", "0px");
+  }
+}
+syncViewport();
+if (window.visualViewport) {
+  // resize 高频（拖动缩放时每帧都发），rAF 合并；scroll 同样
+  let vvRaf = 0;
+  const onVV = () => {
+    if (vvRaf) return;
+    vvRaf = requestAnimationFrame(() => { vvRaf = 0; syncViewport(); });
+  };
+  window.visualViewport.addEventListener("resize", onVV);
+  window.visualViewport.addEventListener("scroll", onVV);
+} else {
+  window.addEventListener("resize", syncViewport);
+}
 
 for (const el of document.querySelectorAll(".side .gear, .side .side-toggle")) {
   el.addEventListener("mouseenter", () => sideTipShow(el));
@@ -1891,7 +2010,7 @@ async function cardClear() {
     });
     const res = await r.json();
     $("cardResult").textContent = res.removed
-      ? "撕掉了。他恢复出厂人格——但已经长出来的性格不会回退，那部分是他自己的。"
+      ? "撕掉了。他恢复出厂人格，那些「我最近变敏感了」的旧结论也一起清空了——但已经长出来的性格不会回退，那部分是他自己的。"
       : "本来就没有生效的卡。";
     cardNow();
   } catch (e) { $("cardResult").textContent = "（没连上，稍后再试）"; }
@@ -1941,19 +2060,26 @@ $("btnTheme").addEventListener("click", (e) => {
   sideTipHide();          // 鼠标还悬在按钮上，别让提示叠在菜单第一项上
   bgMenu.hidden = !bgMenu.hidden;
   if (!bgMenu.hidden) {
-    // fixed 定位锚在按钮右侧；贴底时向上让
+    // fixed 定位锚在按钮右侧；贴边/缩放时钳进可视矩形（clampFloat）
     const r = $("btnTheme").getBoundingClientRect();
-    bgMenu.style.left = r.right + 12 + "px";
-    bgMenu.style.top =
-      Math.max(8, Math.min(r.top - 6, window.innerHeight - bgMenu.offsetHeight - 12)) + "px";
+    let p = clampFloat(bgMenu, r.right + 12, r.top - 6);
+    // 右边装不下就往左翻到按钮左侧（手机上按钮可能already贴右缘）
+    if (p.x + bgMenu.offsetWidth > vvBox().l + vvBox().w - 8) {
+      p = clampFloat(bgMenu, r.left - bgMenu.offsetWidth - 12, r.top - 6);
+    }
+    bgMenu.style.left = p.x + "px";
+    bgMenu.style.top = p.y + "px";
   }
 });
 document.addEventListener("click", (e) => {
   if (!bgMenu.hidden && !bgMenu.contains(e.target)) bgMenu.hidden = true;
 });
 // 识海开在聊天窗内的嵌入式面板（2026-11-15 用户裁决：不再开独立窗口）：
-// iframe 承载 /sea——聊天页原地不动，在途请求永远不被掐断，也没有第二
+// iframe 承载 /nebula——聊天页原地不动，在途请求永远不被掐断，也没有第二
 // 个窗口要管。关闭时清掉 iframe src，three.js 的渲染循环随之停掉。
+// 2026-12-01：面板从 /sea（fact 层，7 颗星）换成 /nebula（全量经历星云，
+// 269 主星 + 122 星尘）。旧页保留在 /sea，直接改地址还能打开做对照。
+const SEA_URL = "/nebula";
 function closeSea() {
   $("seaOverlay").hidden = true;
   $("seaFrame").src = "about:blank";
@@ -1962,7 +2088,7 @@ $("btnSea").addEventListener("click", (e) => {
   e.preventDefault();
   const ov = $("seaOverlay"), fr = $("seaFrame");
   if (ov.hidden) {
-    if (!fr.src || fr.src === "about:blank") fr.src = "/sea";
+    if (!fr.src || fr.src === "about:blank") fr.src = SEA_URL;
     ov.hidden = false;
   } else closeSea();                     // 再点一次 = 收起（开关语义）
 });

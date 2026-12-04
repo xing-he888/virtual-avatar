@@ -1,0 +1,88 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: #05060e; }
+body {
+  font: 13px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #cfd3ea; user-select: none;
+}
+#sea { position: fixed; inset: 0; display: block; cursor: grab; }
+#sea:active { cursor: grabbing; }
+
+.hud {
+  position: fixed; top: 0; left: 0; right: 0; display: flex;
+  justify-content: space-between; align-items: flex-start;
+  padding: 16px 20px; pointer-events: none;
+}
+.hud-title { display: flex; gap: 12px; align-items: center; }
+.glyph { font-size: 26px; color: #9db4ff; text-shadow: 0 0 18px #4a6bff; }
+.title { font-size: 17px; font-weight: 600; letter-spacing: 2px; }
+.sub { font-size: 12px; color: #7f86a8; font-variant-numeric: tabular-nums; }
+.hud-right { text-align: right; }
+.mood { font-size: 13px; color: #aeb6d8; text-shadow: 0 0 12px currentColor; }
+.back {
+  display: inline-block; margin-top: 6px; color: #8f9ac4; font-size: 12px;
+  text-decoration: none; border: 1px solid #2c3358; border-radius: 999px;
+  padding: 2px 12px; pointer-events: auto;
+}
+.back:hover { color: #dfe4ff; border-color: #4a5588; }
+
+.legend {
+  position: fixed; left: 20px; bottom: 16px; display: flex; gap: 14px;
+  font-size: 11px; color: #7f86a8; flex-wrap: wrap; max-width: 60vw;
+}
+.legend span { cursor: pointer; transition: opacity .18s, color .18s; }
+.legend span.off { opacity: .32; }
+.legend span:hover { color: #dfe4ff; }
+.legend .sep { width: 1px; background: #2c3358; cursor: default; }
+.legend i { display: inline-block; vertical-align: -1px; margin-right: 4px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; }
+.dot.hub { background: #ffe9a8; box-shadow: 0 0 6px #ffe9a8; }
+.dot.dust { background: #6b7398; box-shadow: 0 0 5px #6b7398; }
+.dot.cluster { background: #7ee0c8; box-shadow: 0 0 6px #7ee0c8; }
+.line { width: 16px; height: 0; border-top: 1px solid; }
+.line.sem { border-color: #a86ad8; }
+.line.turn { border-color: #d8b86a; }
+.line.seq { border-color: #4a5588; }
+.line.ent { border-color: #5a8db8; }
+.line.hub { border-color: #ffe9a8; }
+.line.dust { border-color: #3b4266; }
+.line.fact { border-color: #7ee0c8; }
+.line.mood { border-color: #ff7fa8; }
+.line.core { border-color: #ff9ad0; }
+.line.wake { border-color: #ffffff; border-style: dashed; }
+.line.dup { border-color: #4a4478; border-style: dotted; }
+
+.controls {
+  position: fixed; right: 20px; top: 62px; display: flex; gap: 8px;
+}
+.controls button {
+  font: inherit; font-size: 11px; color: #8f9ac4; cursor: pointer;
+  background: #0d1122cc; border: 1px solid #2c3358; border-radius: 999px;
+  padding: 3px 12px; transition: color .18s, border-color .18s, background .18s;
+}
+.controls button:hover { color: #dfe4ff; border-color: #4a5588; }
+.controls button.on { color: #0b0e1c; background: #9db4ff; border-color: #9db4ff; }
+
+.hint {
+  position: fixed; right: 20px; bottom: 16px; font-size: 11px; color: #565d80;
+}
+
+/* 星团名：由 JS 每帧投影定位。必须是 fixed + 自己消掉文档流，
+   否则它会作为普通 block 堆在左上角（曾经的 bug：标签全飘到屏幕左外）。 */
+.cluster-label {
+  position: fixed; left: 0; top: 0; pointer-events: none;
+  font-size: 11px; line-height: 1.35; letter-spacing: .5px;
+  color: #9fb4d8; white-space: nowrap;
+  text-shadow: 0 0 10px #0a1030, 0 0 4px #05060e, 0 1px 2px #000;
+  will-change: transform; z-index: 2;
+}
+.cluster-label::after {
+  content: attr(data-count); margin-left: 5px; font-size: 10px;
+  color: #4f5b80; font-variant-numeric: tabular-nums;
+}
+.tip {
+  position: fixed; max-width: 320px; background: #121528ee;
+  border: 1px solid #353d6e; border-radius: 10px; padding: 8px 12px;
+  font-size: 12px; color: #dfe3ff; pointer-events: none; z-index: 5;
+  box-shadow: 0 0 24px #0a1030; line-height: 1.5;
+}
+.tip b { color: #fff; font-weight: 600; }
+.tip .meta { color: #7f86a8; font-size: 11px; margin-top: 3px; }

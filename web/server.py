@@ -49,6 +49,99 @@ except ImportError:     # 以包方式导入（import web.server）时走命名�
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
 
+# ---- 识海星云（/api/nebula）----
+# 星云的全部几何在 tools/nebula_build.py 里离线算好：谱嵌入定坐标、
+# Louvain 定星团、kNN+时序+实体定连线。这里只负责「什么时候重算」。
+# 为什么不在请求里现算：谱嵌入 269 星 5ms 没问题，但把 391 条 obs 的
+# 向量补齐 + 1.9s 建图放在 HTTP 线程里，前端 5s 轮询会互相踩。
+NEBULA_JSON = os.path.join(ROOT, "data", "nebula.json")
+NEBULA_BUILD = os.path.join(ROOT, "tools", "nebula_build.py")
+# 重算节奏：库里有新经历就重算，但别每来一句话就重算（一次建图 ~2s）。
+# 攒够 8 条新经历、或距上次建图超过 120s，才真的跑。
+NEBULA_REBUILD_EVERY = 8
+NEBULA_MAX_AGE = 120.0
+_nebula_lock = threading.Lock()
+
+
+def _obs_head():
+    """(max(obs_id), count(*)) —— 只读连接，WAL 下不挡聊天线程写。"""
+    import sqlite3
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % os.path.join(
+            ROOT, "data", "xiaoxing.db"), uri=True, timeout=1.0)
+        try:
+            row = con.execute("SELECT COALESCE(MAX(obs_id),0), COUNT(*) "
+                              "FROM obs").fetchone()
+            return int(row[0]), int(row[1])
+        finally:
+            con.close()
+    except Exception:                             # noqa: BLE001
+        return 0, 0
+
+
+def _nebula_stale(data):
+    """星云是否需要重算：新经历够多，或旧到超过保质期。"""
+    meta = (data or {}).get("meta") or {}
+    built = meta.get("built_at") or 0
+    head = meta.get("obs_head") or 0
+    now_head, _ = _obs_head()
+    if not built:
+        return True
+    if now_head - head >= NEBULA_REBUILD_EVERY:
+        return True
+    import time
+    return (time.time() - built) > NEBULA_MAX_AGE and now_head > head
+
+
+def nebula_data(force=False, timeout=180):
+    """读 data/nebula.json；过期（或 force）就重跑构建器。
+
+    返回 (data, err)。err 非空时 data 仍是旧文件内容——星云是观察窗，
+    不能因为它挂掉影响聊天页；前端继续画旧星云，hud 上标一句「重算失败」。
+    """
+    data = None
+    if os.path.isfile(NEBULA_JSON):
+        try:
+            with open(NEBULA_JSON, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = None
+    if data is not None and not force and not _nebula_stale(data):
+        return data, None
+
+    err = None
+    with _nebula_lock:
+        # 等锁期间别的请求可能刚建完，重新判一次
+        if not force and os.path.isfile(NEBULA_JSON):
+            try:
+                with open(NEBULA_JSON, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not _nebula_stale(data):
+                    return data, None
+            except (OSError, ValueError):
+                pass
+        try:
+            import subprocess
+            # 用 venv 的解释器：服务可能被 Homebrew python（无 numpy）起起来，
+            # sys.executable 就不可靠了。.venv/bin/python 在就用它。
+            venv_py = os.path.join(ROOT, ".venv", "bin", "python")
+            py = venv_py if os.path.isfile(venv_py) else sys.executable
+            proc = subprocess.run(
+                [py, NEBULA_BUILD, "--out", NEBULA_JSON],
+                cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "build failed")[-800:]
+        except Exception as exc:                  # noqa: BLE001
+            err = "%s: %s" % (type(exc).__name__, exc)
+    try:
+        with open(NEBULA_JSON, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        return dict(error="nebula unavailable", detail=str(exc)[:300]), str(exc)
+    if err:
+        data["build_error"] = err
+    return data, None
+
 # 只接受 POST 的路由（/api/settings 例外，它 GET/POST 都有）。
 # GET 打上来给 405 而不是 404——curl 不带 -d 默认发 GET，容易踩。
 POST_ONLY = frozenset(("/api/chat", "/api/settings/test", "/api/correct",
@@ -137,6 +230,18 @@ def make_handler(app, httpd=None):
                 self._json(app.state())
             elif route == "/api/graph":
                 self._json(app.display_graph())
+            elif route == "/api/nebula":
+                # 识海星云：全量经历图。?force=1 强制重算（前端"刷新"按钮用）
+                q = parse_qs(urlsplit(self.path).query)
+                force = (q.get("force") or ["0"])[0] in ("1", "true", "yes")
+                data, err = nebula_data(force=force)
+                self._json(data, 500 if err else 200)
+            elif route == "/nebula":
+                self._static("nebula.html")
+            elif route == "/nebula.js":
+                self._static("nebula.js")
+            elif route == "/nebula.css":
+                self._static("nebula.css")
             elif route == "/sea":
                 self._static("sea.html")
             elif route == "/sea.js":
@@ -145,6 +250,18 @@ def make_handler(app, httpd=None):
                 self._static("sea.css")
             elif route == "/vendor/three.min.js":
                 self._static("vendor/three.min.js")
+            elif route.startswith("/vendor/three152/"):
+                # three r152.2 的 ESM + examples/jsm（本地化，不走 CDN）。
+                # 只放行白名单子路径，挡掉 ../ 穿越。
+                rel = route[len("/vendor/three152/"):]
+                if (not rel or ".." in rel or rel.startswith("/")
+                        or not re.fullmatch(
+                            r"three\.module\.js|LICENSE"
+                            r"|addons/(postprocessing|shaders)"
+                            r"/[A-Za-z0-9_]+\.js", rel)):
+                    self._json(dict(error="not found"), 404)
+                    return
+                self._static("vendor/three152/" + rel)
             elif route == "/api/settings":
                 self._json(app.get_settings())
             elif route == "/api/memories":

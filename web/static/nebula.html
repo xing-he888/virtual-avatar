@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>识海 · 星云</title>
+<link rel="stylesheet" href="/nebula.css">
+</head>
+<body>
+<canvas id="sea"></canvas>
+
+<div class="hud">
+  <div class="hud-title">
+    <span class="glyph">✦</span>
+    <div>
+      <div class="title">识 海</div>
+      <div class="sub" id="stats">载入中…</div>
+    </div>
+  </div>
+  <div class="hud-right">
+    <div class="mood" id="moodLine"></div>
+    <a class="back" id="backToChat" href="/">回到对话</a>
+  </div>
+</div>
+
+<div class="legend" id="legend">
+  <span data-kind="sem"><i class="line sem"></i>同义</span>
+  <span data-kind="turn"><i class="line turn"></i>问答</span>
+  <span data-kind="seq"><i class="line seq"></i>承接</span>
+  <span data-kind="ent"><i class="line ent"></i>同人</span>
+  <span data-kind="hub"><i class="line hub"></i>枢纽</span>
+  <span data-kind="fact"><i class="line fact"></i>事实</span>
+  <span data-kind="mood"><i class="line mood"></i>情绪</span>
+  <span data-kind="core"><i class="line core"></i>人格</span>
+  <span data-kind="dust"><i class="line dust"></i>星尘</span>
+  <span data-kind="wake"><i class="line wake"></i>取代链</span>
+  <span data-kind="dup"><i class="line dup"></i>重复句</span>
+  <span class="sep"></span>
+  <span data-kind="dustNode"><i class="dot dust"></i>元数据</span>
+  <span data-kind="labels"><i class="dot cluster"></i>星团名</span>
+</div>
+
+<div class="controls">
+  <button id="btnTour" type="button">▶ 自动巡航</button>
+  <button id="btnReset" type="button">⌖ 复位</button>
+</div>
+
+<div class="hint">拖动旋转 · 滚轮缩放 · 悬停看原话 · 点星星飞进去 · 点图例可开关</div>
+<div class="tip" id="tip" hidden></div>
+
+<!-- three r152.2 ESM + addons，全本地（web/static/vendor/three152/），不走 CDN。
+     r152 的 examples/jsm 内部写 `from 'three'`，importmap 必须把 'three' 映射到
+     同版本 core，否则会拉到一个独立的 three 实例。 -->
+<script type="importmap">
+{ "imports": {
+    "three": "/vendor/three152/three.module.js",
+    "three/addons/": "/vendor/three152/addons/"
+} }
+</script>
+<script type="module" src="/nebula.js"></script>
+<script>
+// 嵌入在聊天页 iframe 里时，把「回到对话」换成 postMessage 收起面板
+if (window.self !== window.top) {
+  const b = document.getElementById("backToChat");
+  b.textContent = "✕ 收起识海";
+  b.href = "javascript:void 0";
+  b.addEventListener("click", (e) => {
+    e.preventDefault();
+    parent.postMessage("xiaoxing-close-sea", "*");
+  });
+}
+</script>
+</body>
+</html>

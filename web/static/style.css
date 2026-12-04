@@ -195,6 +195,8 @@ body {
   background: var(--panel, #FFFFFF); color: var(--text);
   border: 1px solid var(--line); border-radius: 9px; padding: 4px 10px;
   font-size: var(--fs-caption, 12px);
+  /* 缩放后可视宽度可能只有 200px，长提示别撑出屏幕（JS 已 clamp 位置） */
+  max-width: calc(var(--vvw, 100vw) - 24px); overflow: hidden; text-overflow: ellipsis;
   box-shadow: var(--shadow-menu, 0 8px 28px rgba(0, 0, 0, 0.16));
   transition: opacity var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
               transform var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
@@ -396,10 +398,18 @@ body.s9 .hero-title { font-size: 22px; letter-spacing: 0.01em; }
 body.s9 #chipResume { position: absolute; visibility: hidden; }
 /* 极窄时对称留白太吃亏：右侧详情栏已滑出只剩 12px，左侧图标轨却要 80px，
    composer 被压到 144px 宽（placeholder 折两行）。s9 起把 composer 重新锚到
-   「左轨右缘 ~ 右边 12px」这段的真实中点，宽度按真实可用算。 */
+   「左轨右缘 ~ 右轨左缘」这段的真实中点，宽度按真实可用算。
+   —— 2026-12-01 修 bug：原先这里写死 left:50vw+34 / width:100vw-96，等价于
+   假设「右轨永远是收起态的 12px」。用户在这一档手动展开右侧详情栏后，
+   composer 右端按 vw-96 算出来比自由区宽 205px，直接钻进面板底下压住发送键
+   （680px 窗实测 comp.right=646 / detail.left=441）。改成跟着 --rail-l /
+   --rail-r 实算，右轨一展开（240px）宽度与锚点同步收回，重合量恒为负。
+   两轨为 (80,12) 时新公式 = 旧常量，老行为逐像素不变。 */
 body.s9 .composer {
-  left: calc(50vw + 34px);
-  width: min(712px, calc(100vw - 96px));
+  left: calc(var(--rail-l, 232px) +
+            (100vw - var(--rail-l, 232px) - var(--rail-r, 240px)) / 2);
+  width: min(712px,
+             calc(100vw - var(--rail-l, 232px) - var(--rail-r, 240px) - 16px));
 }
 
 /* 自动让位相位：右栏滑出（tiny）、侧栏收成图标轨（narrow）。只切几何与
@@ -471,17 +481,32 @@ body.rail-locked .side-toggle:hover { color: var(--dim); background: transparent
 .cursor { display: inline-block; width: 7px; height: 1em; background: var(--text);
   vertical-align: text-bottom; animation: blink 1s infinite; }
 
-/* ---------- 输入区（悬浮胶囊：无底板，fixed 锚视口中轴）----------
+/* ---------- 输入区（悬浮胶囊：无底板，fixed 锚在两侧轨道之间的自由区）----------
    底板矩形已删（用户裁决：只要椭圆输入框，做成悬浮效果）。fixed 锚
-   50vw + 侧栏改悬浮覆盖层 ⇒ 侧栏收/展全程输入框位置钉死不动。 */
+   50vw + 侧栏改悬浮覆盖层 ⇒ 侧栏收/展全程输入框位置钉死不动。
+
+   锚点纪律（2026-12-01 修「右栏展开压住发送键」）：
+   必须按 --rail-l / --rail-r **各自**实算，不能用 max() 对称让位。
+   旧写法 left:50vw + width:min(...,92vw, vw-2*max(railL,railR)-16) 有两个坑：
+     · max() 把「左 80 / 右 240」当成 240/240，白白丢掉左侧 160px 的自由区，
+       660~960 区间 composer 被压到 172px；
+     · 92vw 项在 s1~s8 抢在第三项之前生效（660*0.92=607 > 实需），宽度不再
+       受右轨约束，右端直接钻进详情面板 205px 压住发送键。
+   新公式在两轨等宽时与旧式逐像素等价（railL==railR==r ⇒
+   left=vw/2、width=vw-2r-16），只有不对称时才真正起作用。 */
 .composer {
-  position: fixed; bottom: 20px; left: 50vw; transform: translateX(-50%);
-  /* 第三个 min 项：窄窗时不钻到侧栏/右栏底下（--rail 由 app.js 改写） */
+  position: fixed; bottom: 20px;
+  left: calc(var(--rail-l, 232px) +
+            (100vw - var(--rail-l, 232px) - var(--rail-r, 240px)) / 2);
+  transform: translateX(-50%);
   width: min(712px, 92vw,
-             calc(100vw - 2 * max(var(--rail-l, 232px), var(--rail-r, 240px)) - 16px));
+             calc(100vw - var(--rail-l, 232px) - var(--rail-r, 240px) - 16px));
   z-index: 5; padding: 0;
   display: flex; flex-direction: column;
-  transition: width var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
+  /* left 与 width 同步过渡：右栏展开时两者一起收，单改 width 会让胶囊先窄后
+     平移，看起来像被拽了一下 */
+  transition: width var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)),
+              left var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .composer-row {
   display: flex; align-items: flex-end; gap: 8px;
@@ -597,9 +622,25 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 /* ---------- 弹窗（设置 / 记忆 / 成长）—— 内容层：偏实底 + sheet 动画 ---------- */
 /* iOS sheet 语义：mask 恒在 DOM，opacity+pointer-events 控显隐，.open 进
    出场走弹簧（app.js openMask/closeMask）。[hidden] 规则保留作安全网。 */
+/* 尺寸基准 = **可视视口**，不是布局视口（2026-12-01 用户实测：页面一缩放
+   弹窗就比屏幕大、右边和底部被切掉，「板子该实时跟着放大缩小」）。
+   window.innerWidth / 100vw 在缩放后不变，变的只有 visualViewport；app.js
+   syncViewport() 在 visualViewport 的 resize/scroll 上把这里三个变量写成
+   当前可视矩形的 px 值（--vvx/--vvy 是它的左上角偏移，缩放后可能不是 0）。
+   兜底用 100vw/100vh，JS 没跑到时行为与旧版一致。 */
 .mask {
-  position: fixed; inset: 0; background: var(--mask-bg);
-  display: flex; align-items: center; justify-content: center; z-index: 10;
+  position: fixed;
+  left: var(--vvx, 0px); top: var(--vvy, 0px);
+  width: var(--vvw, 100vw); height: var(--vvh, 100vh);
+  background: var(--mask-bg);
+  display: flex; align-items: center; justify-content: center;
+  /* 层级：必须压过所有导航层（.side/.detail 40、.detail-toggle 45、
+     .bg-menu 60、.side-tip 90），否则窄窗/页面缩放下弹窗边缘一伸到
+     栏下，就会被栏盖住 —— 表现是「左栏还是亮白没变暗、弹窗被切掉一
+     条」（2026-12-01 用户截图实测）。遮罩全屏且 pointer-events:auto，
+     压过栏之后顺带把栏一起锁住，点不到。
+     仍要低于 #seaOverlay(400)，识海是全屏内嵌面板，不属于弹窗族。 */
+  z-index: 100;
   opacity: 0; pointer-events: none;
   transition: opacity var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
 }
@@ -611,7 +652,10 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 }
 .mask.open .modal { transform: none; }
 .modal {
-  width: min(440px, 92vw); background: var(--panel); border: 1px solid var(--line);
+  width: min(440px, calc(var(--vvw, 100vw) * 0.92));
+  max-height: calc(var(--vvh, 100vh) - 32px);
+  overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--r-panel, 20px); padding: 18px 20px;
   box-shadow: var(--shadow-panel, 0 16px 40px rgba(0, 0, 0, 0.22));
 }
@@ -643,7 +687,10 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 .test-result.bad { color: #C23B2E; }
 
 /* ---------- 记忆修正面板 ---------- */
-.mem-modal { width: min(640px, 92vw); max-height: 80vh; display: flex; flex-direction: column;
+/* 宽高都跟可视视口走（--vvw/--vvh 由 app.js syncViewport 写入）：
+   缩放后 92vw/80vh 仍是布局视口的值，会撑出屏幕。 */
+.mem-modal { width: min(640px, calc(var(--vvw, 100vw) * 0.92));
+  max-height: calc(var(--vvh, 100vh) * 0.80); display: flex; flex-direction: column;
   transition: max-height var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)); }
 /* grabber（sheet 把手）+ 三档高度（iOS detent 语义：点一下循环） */
 .grabber {
@@ -652,12 +699,12 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
   transition: background var(--dur-fast, 0.18s);
 }
 .grabber:hover { background: var(--dim); }
-.mem-modal.detent-tall { max-height: 90vh; }
-.mem-modal.detent-half { max-height: 60vh; }
-.card-modal { max-height: 80vh; overflow-y: auto;
+.mem-modal.detent-tall { max-height: calc(var(--vvh, 100vh) * 0.90); }
+.mem-modal.detent-half { max-height: calc(var(--vvh, 100vh) * 0.60); }
+.card-modal { max-height: calc(var(--vvh, 100vh) * 0.80); overflow-y: auto;
   transition: max-height var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1)); }
-.card-modal.detent-tall { max-height: 90vh; }
-.card-modal.detent-half { max-height: 60vh; }
+.card-modal.detent-tall { max-height: calc(var(--vvh, 100vh) * 0.90); }
+.card-modal.detent-half { max-height: calc(var(--vvh, 100vh) * 0.60); }
 .mem-list { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
 .mem-row {
   display: flex; align-items: center; gap: 10px;
@@ -822,7 +869,12 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
    控件层玻璃配方（HIG Materials：玻璃只给控件层），底部居中弹簧滑入，
    到点自灭（JS 定时，showToast/dismissToast 管） */
 .toast {
-  position: fixed; left: 50%; bottom: 24px; z-index: 70;
+  /* 跟可视视口走（同 .mask）：页面缩放到 150% 时布局视口的底边已经滑出
+     屏幕外，toast 写 bottom:24px 就跟着一起消失；--vvh + --vvy 才是眼前
+     那条边。left 同理用可视矩形中点，放大后偏移不为 0。 */
+  position: fixed; z-index: 70;
+  left: calc(var(--vvx, 0px) + var(--vvw, 100vw) * 0.5);
+  top: calc(var(--vvy, 0px) + var(--vvh, 100vh) - 24px);
   font-size: var(--fs-caption, 12px); color: var(--text);
   background: var(--surface-top);
   backdrop-filter: var(--blur-control, blur(20px) saturate(1.5));
@@ -830,11 +882,11 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
   border: 1px solid var(--line);
   border-radius: var(--r-capsule, 999px); padding: 8px 16px;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), var(--shadow-toast, 0 4px 16px rgba(0, 0, 0, 0.14));
-  max-width: min(86vw, 480px); text-align: center; overflow-wrap: anywhere;
-  opacity: 0; transform: translate(-50%, 8px); pointer-events: none;
+  max-width: min(calc(var(--vvw, 100vw) * 0.86), 480px); text-align: center; overflow-wrap: anywhere;
+  opacity: 0; transform: translate(-50%, calc(-100% + 8px)); pointer-events: none;
   transition: opacity var(--dur-fast, 0.18s) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), transform var(--dur-med, 0.45s) var(--ease-spring, cubic-bezier(0.32, 0.72, 0, 1));
 }
-.toast.in { opacity: 1; transform: translate(-50%, 0); }
+.toast.in { opacity: 1; transform: translate(-50%, -100%); }
 
 /* 设置弹窗·音色区 */
 .set-sub { font-size: var(--fs-note, 13px); margin: 14px 0 4px; color: var(--dim); }
@@ -844,7 +896,11 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 
 /* ---------- 识海内嵌面板（2026-11-15：替代独立小窗，聊天窗内开关） ---------- */
 #seaOverlay {
-  position: fixed; inset: 0; z-index: 400;
+  /* 同样是全屏层：inset:0 跟的是布局视口，缩放后会盖出可视区（底部
+     留白/右侧切边）；改用可视矩形，缩放时跟着眼前这块屏走。 */
+  position: fixed; z-index: 400;
+  left: var(--vvx, 0px); top: var(--vvy, 0px);
+  width: var(--vvw, 100vw); height: var(--vvh, 100vh);
   display: flex; flex-direction: column;
   background: rgba(2, 2, 8, 0.92);
   backdrop-filter: blur(6px);
@@ -853,7 +909,7 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 #seaFrame { flex: 1; width: 100%; border: 0; background: #010104; }
 
 /* ---------- 调教台（第五本账 directive）：三段式，草案不落库 ---------- */
-.tune-modal { width: min(620px, 94vw); }
+.tune-modal { width: min(620px, calc(var(--vvw, 100vw) * 0.94)); }
 /* 每步都用 [hidden] 切换。硬约定：写了 display 的盒子必须自带 [hidden]
    规则，否则 display 会盖过 hidden（本文件 .mask / .pic-preview 同款教训）
    （本条规则被 tests/test_ui.py [10]/[11] 逐字锁定，勿改写法） */
@@ -920,7 +976,7 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 .grow-tune-entry .hint { flex: 1; }
 
 /* ---------- 人设卡（第六本账）：整段角色扮演底稿 ---------- */
-.card-modal { width: min(620px, 94vw); }
+.card-modal { width: min(620px, calc(var(--vvw, 100vw) * 0.94)); }
 /* 复用 .tune-step 的三段切换纪律：写了 display 的盒子自带 [hidden] 规则
    （.tune-step[hidden] 已有，卡段用同一 class，无需重复） */
 .card-input {
@@ -956,8 +1012,13 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
   white-space: nowrap;
 }
 
-/* 清空按钮武装态：第一击后的 3 秒确认窗（confirm() 在部分环境被静默拒） */
-.danger-armed { color: #e05252 !important; }
+/* 武装态：第一击后的 3 秒确认窗（confirm() 在部分环境被静默拒）。
+   记忆面板的「撤回」与顶栏「清空聊天」共用这一套——原生 confirm 在微信
+   内置浏览器/无头/扩展注入页会被吞掉，点了按钮等于没点（2026-11-21 用户
+   实测；2026-12-01 撤回按钮同一坑复测确认）。 */
+.danger-armed { color: #e05252 !important; border-color: #e05252 !important; }
+.mem-actions button.danger-armed { background: color-mix(in srgb, #e05252 10%, var(--panel2)); }
+.mem-actions button[disabled] { opacity: .55; cursor: default; }
 
 /* ---------- 苹果化增强（渐进增强，全部可安全降级） ---------- */
 /* 连续曲率（squircle）：只给大圆角面板；小半径看不出差别不上 */
@@ -985,6 +1046,7 @@ body.hero-on .dt-label { max-width: 130px; opacity: 1; margin-left: 10px; }
 @media (max-width: 640px) {
   .mask { align-items: flex-end; }
   .mask .modal { width: 100%; max-width: 100%;
+    max-height: calc(var(--vvh, 100vh) - 12px);
     border-radius: var(--r-panel, 20px) var(--r-panel, 20px) 0 0;
     transform: translateY(24px); }
   .mask.open .modal { transform: none; }

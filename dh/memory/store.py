@@ -99,7 +99,8 @@ CREATE TABLE IF NOT EXISTS self_narr(
   id INTEGER PRIMARY KEY,
   claim TEXT NOT NULL,
   weight REAL NOT NULL,
-  updated_t REAL NOT NULL
+  updated_t REAL NOT NULL,
+  gen INTEGER NOT NULL DEFAULT 0   -- 人设卡世代：换卡/撕卡即换代，旧结论一键失效
 );
 
 -- 标定表：只插不改，读的时候取 fitted_t 最新的一行 [STORE §6]
@@ -299,6 +300,17 @@ class MemoryStore:
         if "salience" not in cols:
             self.con.execute(
                 "ALTER TABLE obs ADD COLUMN salience REAL NOT NULL DEFAULT 0.15")
+            self.con.commit()
+        # self_narr.gen：人设卡世代号。用户 2026-12-01 裁决——「换人设卡时
+        # 自我认知应该清零，然后跟着新卡重新长」。实现方式是**换代而非删除**：
+        # 贴卡/撕卡把 meta `self_narr_gen` +1，旧世代的行全部留在库里（成长层
+        # 历史不撒谎，可审计），但 self_narrs() 只返回当前世代，于是面板、提示
+        # 词「自我认知：」段、persona.md、c3 冲突门同时看不见旧结论。
+        # 老库全按 0 记，与 meta 缺省值一致，升级后行为不变。
+        cols = {r["name"] for r in self.con.execute("PRAGMA table_info(self_narr)")}
+        if "gen" not in cols:
+            self.con.execute(
+                "ALTER TABLE self_narr ADD COLUMN gen INTEGER NOT NULL DEFAULT 0")
             self.con.commit()
 
     # ------------------------------------------------ 观测
@@ -849,15 +861,36 @@ class MemoryStore:
             (kind,)).fetchall()}
 
     # ------------------------------------------------ 自我叙事
-    def add_self_narr(self, claim, weight, t):
+    def self_narr_gen(self):
+        """当前人设卡世代号（缺省 0）。"""
+        try:
+            return int(self.get_meta("self_narr_gen") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def self_narr_bump(self):
+        """换代：贴卡/撕卡后调用。旧世代的叙事不删（append-only 账），
+        只是不再被读到；新世代从空开始，等新卡下的反思/里程碑重新长出来。
+        返回新世代号。"""
+        gen = self.self_narr_gen() + 1
+        self.set_meta("self_narr_gen", gen)
+        return gen
+
+    def add_self_narr(self, claim, weight, t, gen=None):
+        if gen is None:
+            gen = self.self_narr_gen()
         cur = self.con.execute(
-            "INSERT INTO self_narr(claim,weight,updated_t) VALUES(?,?,?)",
-            (claim, weight, t))
+            "INSERT INTO self_narr(claim,weight,updated_t,gen) VALUES(?,?,?,?)",
+            (claim, weight, t, int(gen)))
         return cur.lastrowid
 
-    def self_narrs(self):
+    def self_narrs(self, gen=None):
+        """当前世代（或指定世代）的自我叙事。换代前的旧结论读不到。"""
+        if gen is None:
+            gen = self.self_narr_gen()
         return self.con.execute(
-            "SELECT id,claim,weight,updated_t FROM self_narr ORDER BY weight DESC").fetchall()
+            "SELECT id,claim,weight,updated_t FROM self_narr WHERE gen=? "
+            "ORDER BY weight DESC", (int(gen),)).fetchall()
 
     # ------------------------------------------------ 别名词典
     def alias_learn(self, name, canon):

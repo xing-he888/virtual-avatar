@@ -294,7 +294,18 @@ class ChatServer:
             try:
                 with self.dh.store.lock:
                     res = self.dh.idle(t=time.time())
-                self.dh.save_affect()          # 游移/巩固也把情绪锚存档
+                    # 游移/巩固也把情绪锚存档，并与本轮写入同一 commit。
+                    # ⚠ 这里曾经在锁外单独调 save_affect() 而全程无 commit：
+                    # offline.consolidate/wander 写的 obs、set_meta 写的
+                    # affect_state 都只 execute 不提交（dh/ 全库零 commit
+                    # 纪律，提交本该由宿主做），于是空闲游移跑一次，服务
+                    # 进程就永久挂着一个未提交的写事务——外部任何进程
+                    # （sqlite3 CLI / 脚本 / 备份）一律 `database is locked`，
+                    # 而进程内自带连接照常可写，症状看着像「锁时好时坏」。
+                    # 2026-12-01 实测：外部 BEGIN IMMEDIATE 60 次全失败，
+                    # 服务自身 /api/forget 正常。加 commit 后外部立刻能写。
+                    self.dh.save_affect()
+                    self.dh.store.commit()
             except Exception:                          # noqa: BLE001
                 self.last_activity = time.time()
                 continue
@@ -2053,11 +2064,28 @@ class ChatServer:
 
     def push_activation(self, name, acc):
         """记一次真实发生的点亮（对话扩散 / 游移路径），识海播放。
-        键统一成 "f:<fact_id>"（前端按节点 id 查找）。"""
+
+        同一批激活要喂两套图，两套图认的键不同：
+          "f:<fact_id>" 旧识海（fact 层，记忆的真值投影）
+          "o:<obs_id>"  新识海星云（obs 全表，画的是「说过的每句话」）
+        所以这里一次扩散出两个键空间：fact_id 直接做 f: 键，再经
+        fact.src_obs 折回原话做 o: 键——「点亮」在星云里落到的是
+        **触发这次回忆的那句话**，而不是抽象的三元组，这才看得出
+        「对话流过星云」的样子。
+        """
         acc = {"f:%s" % k: round(float(v), 4) for k, v in acc.items() if v > 0.005}
         if not acc:
             return
-        self.activations.append(dict(t=time.time(), name=name, acc=acc))
+        obs = {}
+        try:
+            fids = [int(k[2:]) for k in acc]
+            q = ("SELECT fact_id, src_obs FROM fact WHERE fact_id IN (%s) "
+                 "AND src_obs IS NOT NULL" % ",".join("?" * len(fids)))
+            for fid, oid in self.dh.store.con.execute(q, fids).fetchall():
+                obs["o:%s" % oid] = acc.get("f:%s" % fid, 1.0)
+        except Exception:                          # noqa: BLE001
+            obs = {}
+        self.activations.append(dict(t=time.time(), name=name, acc=acc, obs=obs))
         del self.activations[:-4]
 
     def state(self):
@@ -2454,6 +2482,14 @@ class ChatServer:
                                   source="用户", rel=1, seg_bnd=0.0,
                                   valence=0.0, salience=config.EMO_SAL_BASE)
             self.dh.store.commit()
+        # 换代后必须重写快照文件：persona.md 里「## 自我叙事」段是落盘的
+        # 旧世代结论，光改 meta 不会动文件——2026-12-01 实测贴卡后 md 里
+        # 仍留着「我最近变得皮实了」。write_md 读的是当前世代的 self_narrs()，
+        # 重写一次就干干净净（新世代为空则落「- （还没有）」）。
+        try:
+            self.dh.growth.write_md(time.time())
+        except Exception:                    # noqa: BLE001  快照写不出来不挡贴卡
+            pass
         res["looks_like_card"] = looks_like_card(text)
         # LLM 读卡打分：把卡里可量化的性格声明落成特质份额（scope='card'），
         # 撕卡时整批回收——面板显示与卡声明对账，成长层不撒谎。
@@ -2485,6 +2521,8 @@ class ChatServer:
                 # 打分不是贴卡的必要条件——失败只记录，卡照常生效
                 res["scores_error"] = str(exc)[:120]
         res["hint"] = ("下一轮对话起生效；想恢复出厂人格就撕掉这张卡。"
+                       "换卡会清空他对自己的旧结论（「我最近变敏感了」这类），"
+                       "新卡下重新长。"
                        + ("性格账本已按卡调整：" + res["traits_note"]
                           if res.get("traits_note") else ""))
         return res
@@ -2493,6 +2531,12 @@ class ChatServer:
         """撕卡：恢复出厂人格 + 整批回收卡带来的特质份额。幂等。"""
         res = self.dh.growth.card.clear()
         if res.get("removed"):
+            # 撕卡也换代（card.clear 内部已 bump），同样要把 persona.md 重写
+            # 一次，否则文件里还留着上一张卡下的旧自我叙事。
+            try:
+                self.dh.growth.write_md(time.time())
+            except Exception:               # noqa: BLE001
+                pass
             try:
                 from dh.growth.card_scores import revoke_card_traits
                 res["traits_revoked"] = revoke_card_traits(self.dh, time.time())

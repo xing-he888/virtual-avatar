@@ -114,6 +114,14 @@ class DigitalHuman:
         # 别名词典：LLM 历史发现的新实体加载进正则快路（自学习的持久半边）
         for r in self.store.alias_all():
             self.writer.ex.learn_alias(r["name"], r["canon"])
+        # ⚠ 上面两步都在写库（declare_pred 是 INSERT ... ON CONFLICT），
+        # 而本方法的 commit 在前面 qrouter.seed() 之后——收尾必须再提一次。
+        # 漏了它，进程一启动就挂着一个未提交的写事务：进程内自带连接照常
+        # 读写，外部任何进程（sqlite3 CLI/备份/脚本）一律 `database is locked`，
+        # 症状看起来像「锁时好时坏」（取决于有没有那次偶发 commit）。
+        # 2026-12-01 实测复现：MemoryStore() 后外部可写，DigitalHuman() 构造完
+        # 立刻 LOCKED，直到补上这一行。
+        self.store.commit()
 
     # ------------------------------------------------ 情绪的墙钟同步
     def _sync_affect_wall(self, now):

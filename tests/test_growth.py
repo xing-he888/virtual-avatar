@@ -579,4 +579,31 @@ a3 = d15b.growth.traits.get()["A"]
 ok(abs(a3 - base) < 1e-9, "撕卡恢复到贴卡前水平", f"{a3:+.3f}")
 ok(_card_applied_net(d15b) == {}, "撕卡清空实进量账")
 
+# [15b] 自我认知的世代隔离：贴卡/撕卡让旧结论失效，但不删行
+d15c = DigitalHuman(seed=84)
+st15 = d15c.store
+ok(st15.self_narr_gen() == 0 and st15.self_narrs() == [], "新库：世代 0、叙事为空")
+st15.add_self_narr("我最近变得皮实了（神经质变化-0.20）", 0.8, 100.0)
+st15.commit()
+ok(len(st15.self_narrs()) == 1, "旧卡时代写下的自我认知可读")
+d15c.growth.card.set("【你的信息】姓名：林知晚。性格清冷内向。", t=200.0)
+st15.commit()
+ok(st15.self_narr_gen() == 1, "贴卡即换代")
+ok(st15.self_narrs() == [], "贴卡后当前世代为空（面板/md 清零）")
+ok(len(st15.self_narrs(gen=0)) == 1, "旧世代仍可审计（append-only 不删行）")
+st15.add_self_narr("我最近说话有点冲，得收着点", 0.55, 300.0)
+st15.commit()
+ok([r[1] for r in st15.self_narrs()] == ["我最近说话有点冲，得收着点"],
+   "新卡下的结论落进新世代")
+ok("皮实" not in d15c.growth.summary_text(), "提示词不再带旧卡结论")
+ok("说话有点冲" in d15c.growth.summary_text(), "提示词带上新世代结论")
+d15c.growth.card.clear()
+st15.commit()
+ok(st15.self_narr_gen() == 2 and st15.self_narrs() == [],
+   "撕卡再换代（恢复出厂人格后自我认知清零）")
+ok(st15.con.execute("SELECT COUNT(*) FROM self_narr").fetchone()[0] == 2,
+   "换代不删行（总行数不变）")
+d15c.growth.card.clear()          # 幂等：没卡可撕
+ok(st15.self_narr_gen() == 2, "无卡时撕卡不换代（幂等）")
+
 print("\n全部通过：%d 项断言" % PASS)

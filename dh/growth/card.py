@@ -81,6 +81,11 @@ class PersonaCard:
         prev = self.get()
         data = dict(text=text, t=float(t) if t is not None else _now())
         self.store.set_meta("persona_card", json.dumps(data, ensure_ascii=False))
+        # 换代：贴卡 = 人格底稿换了，旧的「我最近变敏感了」这类自我认知
+        # 全是上一张卡下的结论，必须作废（用户 2026-12-01 裁决）。这里只
+        # 换代不删行——store 层 append-only，旧世代留在账上可审计，读侧
+        # 只看当前世代。撕卡同理。
+        self.store.self_narr_bump()
         sections, leading = _sections(text)
         return dict(ok=True, n_chars=len(text), sections=sections, leading=leading,
                     replaced=bool(prev), prev_n=len(prev["text"]) if prev else 0)
@@ -88,8 +93,15 @@ class PersonaCard:
     def clear(self):
         """撕掉卡片（恢复出厂人格）。幂等。"""
         had = self.get() is not None
+        if not had:
+            # 没卡可撕：一个字都不写。旧写法无条件 set_meta("")，在没有卡
+            # 的情况下也会挂一个未提交写事务（2026-12-01 查 database is
+            # locked 时发现的同类漏点）。
+            return dict(ok=True, removed=False)
         self.store.set_meta("persona_card", "")
-        return dict(ok=True, removed=had)
+        # 只有真撕到东西才换代：没卡时点「撕卡」不该清掉自我认知
+        self.store.self_narr_bump()
+        return dict(ok=True, removed=True)
 
     # ------------------------------------------------ 提示词
     def prompt_block(self):

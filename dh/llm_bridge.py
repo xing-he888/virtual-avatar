@@ -120,19 +120,20 @@ def style_line(st, roll=None, mode=None):
     return config.STYLE_POOL.get(key)
 
 
-def recent_dialogue_block(dh, question=None, k=10, width=60):
+def recent_dialogue_block(dh, question=None, k=10, width=60, hidden=()):
     """短期上下文：最近 k 条对话（经历层 told+text 的用户/小星发言，滚动）。
 
     长期靠双时态记忆（不是窗口），短期靠这里——回答「上下文怎么做的」：
     不是一个大窗口聊到死，是「事实层 + 滚动近况」两层拼出来的。"""
     rows = dh.store.con.execute(
-        "SELECT source, payload FROM obs "
+        "SELECT obs_id, source, payload FROM obs "
         "WHERE kind='told' AND channel='text' AND source IN ('用户','小星') "
+        "AND NOT EXISTS (SELECT 1 FROM memory_link l WHERE l.obs_id=obs.obs_id AND l.revoked=1) "
         "ORDER BY obs_id DESC LIMIT ?", (k + 1,)).fetchall()
     rows = [r for r in reversed(rows)]               # 时间正序
     lines = []
     for r in rows:
-        if question and r["payload"] == question:
+        if r["obs_id"] in hidden or (question and r["payload"] == question):
             continue                                  # 当前这句由 user 消息承载
         who = "用户" if r["source"] == "用户" else "小星"
         lines.append("%s：%s" % (who, r["payload"][:width]))
@@ -202,7 +203,7 @@ def build_system_prompt(dh, question, ctx=None, parsed=None):
         "",
         memory_context_block(dh, question, ctx=ctx),
     ]
-    dialogue = recent_dialogue_block(dh, question)
+    dialogue = recent_dialogue_block(dh, question, hidden=set(ctx.get("hidden_obs", ())))
     if dialogue:
         lines += [dialogue]
     from .limbic.persona import Persona

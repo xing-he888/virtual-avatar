@@ -136,7 +136,10 @@ def collect_context(dh, question=None, k=None, parsed=None, t_now=None):
     ctx["k_gate"] = k_b
     ctx["disp"] = disp
 
-    seen_spoken = set()
+    from .memory.associations import recall
+    ctx["associations"], hidden = recall(dh.store.con, question, t_now)
+    ctx["hidden_obs"] = sorted(hidden)
+    seen_spoken = {link["payload"] for link in ctx["associations"]}
     # 事实节门槛用**真余弦**：recall 返回的是 z 标准化混合分（时间路的正解
     # 常为负数），旧代码拿它当余弦卡 0.5，把时间路捞上来的正解整个误杀——
     # 实测「我多少岁」的两条年龄 fact 混合分 -0.21/-0.79 全被卡掉，LLM 只
@@ -150,6 +153,9 @@ def collect_context(dh, question=None, k=None, parsed=None, t_now=None):
             qvec = None
     for kind, rid, _sc in hits:
         if kind == "obs":
+            if rid in hidden or dh.store.con.execute(
+                    "SELECT 1 FROM memory_link WHERE obs_id=? AND revoked=1", (rid,)).fetchone():
+                continue
             r = dh.store.obs_row(int(rid))
             if r is None or not r["payload"]:
                 continue
@@ -221,6 +227,17 @@ def render_memory_block(dh, ctx):
             lines.append("【%s·已失效】%s的%s曾是%s" % (tag, ent, pred, val))
         else:
             lines.append("【%s】%s的%s是%s" % (tag, ent, pred, val))
+
+    if ctx.get("associations"):
+        lines.append("【用户原话关联】分清本人和朋友。评价不等于偏好，风险判断是用户观点，"
+                     "不同原话之间的因果须先确认。情境共现不代表固定习惯。")
+        for link in ctx["associations"]:
+            # 同一句可以包含多条偏好，更新其中一项后不能把另一项的旧原话整句带回。
+            if link["kind"] == "偏好":
+                detail = link["value"] + link["topic"]
+            else:
+                detail = link["payload"]
+            lines.append("【%s·%s】%s" % (link["person"], link["kind"], detail))
 
     if ctx["spoken"]:
         lines.append("")

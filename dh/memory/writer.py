@@ -149,6 +149,9 @@ class Writer:
                                     source=src_name,
                                     rel=rel, seg_bnd=1.0 if seg else 0.0,
                                     valence=valence, salience=salience)
+        if speaker in ("用户", "我") and rel == 1:
+            from .associations import record
+            record(self.store.con, obs_id, text)
         self._prev_t = t
         out = dict(obs_id=obs_id, seg=seg, facts=[], mention=None, event=None)
         # 原话向量（kind=obs，row_id=obs_id）：**在抽取之前、无条件**写。
@@ -386,7 +389,8 @@ class Writer:
         return out
 
     def _retract_facts_of_obs(self, obs_id, t):
-        out = []
+        from .associations import withdraw
+        out = withdraw(self.store.con, obs_id)
         for r in self.store.con.execute(
                 "SELECT fact_id, entity, predicate, value FROM fact "
                 "WHERE src_obs=? AND status='active'", (obs_id,)).fetchall():
@@ -395,15 +399,17 @@ class Writer:
                                 predicate=r["predicate"], value=r["value"]))
         return out
 
-    def retract_by_utterance(self, speaker, quote, t):
+    def retract_by_utterance(self, speaker, quote, t, exclude_id=None):
         """句级作废：quote 是说话人某句原话的逐字子串 → 该句派生的全部
         active fact 连坐（「我那句话作废」的形态）。取最近 3 条候选里
         最新的一条命中。"""
         if not quote or not self._grounded_in_history(speaker, quote[:16]):
             return []
+        # 更正本身通常也含引文，不能撤到刚写入的更正句。
         row = self.store.con.execute(
-            "SELECT obs_id FROM obs WHERE source=? AND payload LIKE ? "
-            "ORDER BY t DESC LIMIT 1", (speaker, "%" + quote + "%")).fetchone()
+            "SELECT obs_id FROM obs WHERE source=? AND instr(payload,?)>0 "
+            "AND obs_id IS NOT ? ORDER BY t DESC,obs_id DESC LIMIT 1",
+            (speaker, quote, exclude_id)).fetchone()
         return self._retract_facts_of_obs(row["obs_id"], t) if row else []
 
     def apply_correction(self, speaker, hit, t, text, obs_id):
@@ -428,7 +434,7 @@ class Writer:
             elif hit.whole_sentence:
                 quote = getattr(hit, "quote", None)
                 if quote:
-                    retracted = self.retract_by_utterance(speaker, quote, t)
+                    retracted = self.retract_by_utterance(speaker, quote, t, exclude_id=obs_id)
                     grounded = bool(retracted)
                 else:
                     # 无引文的句级作废：撤回说话人最近一句原话的全部产出

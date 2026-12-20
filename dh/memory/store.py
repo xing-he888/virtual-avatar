@@ -24,6 +24,13 @@ import numpy as np
 from .. import config
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_link(
+  obs_id INTEGER NOT NULL REFERENCES obs(obs_id),
+  person TEXT NOT NULL, topic TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(obs_id,person,topic,kind,value)
+);
+
 CREATE TABLE IF NOT EXISTS obs(
   obs_id   INTEGER PRIMARY KEY,
   t        REAL NOT NULL,

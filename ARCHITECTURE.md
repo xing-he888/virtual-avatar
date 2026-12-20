@@ -111,12 +111,32 @@
 👁 看一眼（take_a_look，同样是模型的决定）：
   慢路径 langgraph 工具循环 → 模型调 take_a_look{question}
        └→ 挂出看请求（内存槽 + Event）→ 页面常驻的 /api/camera/poll
-            长轮询立刻取走 → getUserMedia 抓一帧（抓完立即停轨道，摄像头灯灭）
-            → POST /api/camera/frame → vision/look.py describe_image
-            → 描述写 obs(perceive/rel=0)，只评价新画面，再把观察结果交回模型
+            长轮询立刻取走 → getUserMedia 按需抓两帧（抓完立即停轨道，摄像头灯灭）
+            → POST /api/camera/frame → vision/local.py 判断能否本地回答
+            → 本地无法确认时，vision/look.py describe_image 只接收最新一帧
+            → 描述写 obs(perceive/rel=0)，本地或远程评价择一，结果交回聊天模型
   帧只在内存过一道、不落盘（摄像头≠聊天发图，用户没选择让这张图留盘）；
   页面没开 / 没授权 / 坏帧 → 模型得到诚实的「看不到」，绝不编造。
   终端入口 main.py 仍依赖 vision/camera.py，网页通过浏览器获取画面。
+
+### 摄像头本地分流
+
+网页和桌面端每次取景先在本机检测全部支持的类别，再判断能否回答。明确的摄像头短问句直接拍摄，其他问句由聊天模型决定是否使用 `take_a_look`。文字回复下方显示视觉路径，按回复编号写入 meta 供历史回放。该标签只表示看图路径，不包括文字对话和情绪评价。本地可处理画面概览、简单的存在和画面位置问句，例如“有没有人”“手机在哪里”。类别清单见 `vision/local.py`。两帧检测分数都至少 0.65，中心点在归一化画面中的距离小于 0.10 才确认。询问位置还要求两帧都只有一个候选。阈值是初始经验值。没有检出不能证明不存在。本地能直接回答就不再请求视觉服务。对于其余问法，`vision/grounding.py` 将原话、工具问题和稳定事实列表交给文字模型，模型只能选已有事实的编号或明确要求图片。单次独立观察直接返回模型选中的事实，不再自由改写，也不上传图片。无稳定结果或模型明确需要细节时才发最新帧。文字判断超时或输出无效时只报告已确认事实，不自动发图。未开启常驻拍摄或跨轮跟踪。
+
+模型使用 OpenCV DNN 加载 YOLOX Nano。权重不进 Git，新机器可在项目根目录执行以下命令。缺少权重时自动沿用原流程。
+
+```sh
+mkdir -p models/vision
+curl -fL https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx -o models/vision/yolox_nano.onnx
+echo "c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d  models/vision/yolox_nano.onnx" | shasum -a 256 -c -
+.venv/bin/python tests/test_local_vision.py
+```
+
+### 摄像头的本地情绪反应
+
+本地直接回答和只发文字两条路径共用 `vision/affect.py`，文字判断失败但有本地事实时也照常感知。输入是两帧稳定确认的类别集合，包含未被文字模型选入答案的类别。仅对新鲜程度作出轻微唤醒反应，不按外貌判断身份、好恶、亲密程度或危险。开放性影响新奇反应，外向性调节对人的关注。看到多个类别时只取最强的一次。视觉大模型路径沿用原评价，本地只更新时间，不重复施加刺激。
+
+`meta.camera_last_seen_v1` 保存各类别最近一次出现的时间。相隔一分钟以内不再刺激，随后强度逐渐恢复，低于 0.02 的关注强度忽略，半小时后恢复到初始强度。类别的顺序或画面位置变化不重置习惯。与摄像头观察共用事务，独立记录 `visual_appraisal`，不纳入用户表扬或责备统计。回复下方的视觉唤醒值是视觉造成的实际 A 变化，和文字情绪分开显示。用 `tests/test_visual_affect.py` 和 `tests/test_local_vision.py` 复测。
 
 ## 情绪调控与验证
 

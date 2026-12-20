@@ -62,7 +62,7 @@ class LLMClient:
                     model=self._cfg()["model"])
 
     def chat_raw(self, messages, tools=None, timeout=60, temperature=None,
-                 max_tokens=16000):
+                 max_tokens=16000, max_retries=None):
         """原生 messages + tools（function calling）接口，返回原始响应。
 
         langgraph agent 用它跑工具循环；普通 chat() 是它的单轮糖衣。"""
@@ -73,6 +73,8 @@ class LLMClient:
         kw = dict(model=cfg["model"], messages=messages, max_tokens=max_tokens)
         if temperature is not None:
             kw["temperature"] = temperature
+        if max_retries is not None:
+            client = client.with_options(timeout=timeout, max_retries=max_retries)
         if tools:
             kw["tools"] = tools
         return client.chat.completions.create(**kw)

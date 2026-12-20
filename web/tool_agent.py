@@ -18,7 +18,7 @@ from typing import Annotated, TypedDict
 
 from langgraph.graph import StateGraph, START, END
 
-from .tools import to_openai_tools, run_tool, ToolContext, parse_queued
+from .tools import to_openai_tools, run_tool, ToolContext, parse_queued, DirectReply
 
 MAX_ROUNDS = 3            # agent↔tools 最多往返三次（防循环调用）
 RECURSION_LIMIT = 12      # langgraph 层兜底
@@ -49,6 +49,7 @@ class ToolAgent:
             pending: list           # send_voice 登记项（合成挪到循环外）
             tool_calls: list
             rounds: int
+            direct: str
 
         def agent(state):
             resp = llm.chat_raw(state["messages"], tools=tools)
@@ -79,6 +80,9 @@ class ToolAgent:
                     args = {}
                 content = run_tool(tc.function.name, args, ctx,
                                    user_text=user_text)
+                if (isinstance(content, DirectReply) and len(state["tool_calls"]) == 1
+                        and state["rounds"] == 1):
+                    return {"direct": str(content), "tool_calls": None}
                 if tc.function.name == "send_voice":
                     q = parse_queued(content)
                     if q:
@@ -101,7 +105,7 @@ class ToolAgent:
         g.add_node("tools", tools_node)
         g.add_edge(START, "agent")
         g.add_conditional_edges("agent", route)
-        g.add_edge("tools", "agent")
+        g.add_conditional_edges("tools", lambda s: END if s.get("direct") else "agent")
         self._app = g.compile()
         if probe:
             llm.chat_raw([{"role": "user", "content": "ok"}],
@@ -118,6 +122,8 @@ class ToolAgent:
         except Exception:
             return ((self.llm.chat(messages[0]["content"],
                                    messages[-1]["content"]) or "").strip()), []
+        if out.get("direct"):
+            return out["direct"], []
         final = ""
         for m in reversed(out.get("messages", [])):
             if m.get("role") == "assistant" and m.get("content"):

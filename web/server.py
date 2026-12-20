@@ -406,7 +406,8 @@ def make_handler(app, httpd=None):
                 self._json(app.camera_frame(payload.get("id"),
                                             payload.get("data"),
                                             err=payload.get("err"),
-                                            lum=payload.get("lum")))
+                                            lum=payload.get("lum"),
+                                            previous=payload.get("previous")))
             elif route == "/api/tune/parse":
                 # 第一段：解析成草案，不落库。草案住进程内存 + TTL，
                 # 因为账本记事实、草案不是事实（落库=删不掉的垃圾行）

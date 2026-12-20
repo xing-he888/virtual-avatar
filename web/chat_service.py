@@ -12,6 +12,7 @@ HTTP 编排在 server.py（薄层）；LLM 请求在 llm_client.py。
     Pezenka 2024 / USF 2022  情绪表达提升拟人化与温暖 -> 回复节奏是文字聊天的韵律通道
 """
 import base64
+from contextvars import ContextVar
 from collections import OrderedDict
 import json
 import os
@@ -20,6 +21,9 @@ import sys
 import threading
 import time
 import uuid
+
+_camera_original = ContextVar("camera_original", default="")
+_camera_routes = ContextVar("camera_routes", default=None)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -40,7 +44,7 @@ import numpy as np  # noqa: E402
 # 工具箱：@tool 装饰器声明（tools.py）+ langgraph 循环（tool_agent.py）
 from . import tool_agent                      # noqa: E402
 from .tool_agent import ToolAgent             # noqa: E402
-from .tools import ToolContext, TOOL_NOTE     # noqa: E402
+from .tools import ToolContext, TOOL_NOTE, DirectReply     # noqa: E402
 
 try:
     from llm_client import LLMClient, DEFAULT_BASE_URL, DEFAULT_MODEL  # noqa: E402
@@ -1160,6 +1164,16 @@ class ChatServer:
         纪律：store.lock 只锁记忆读写——LLM 在锁外飞，用户随时插话：
         插话立刻进入下一轮；被插断的那句答完会带 late 标记回来，
         打断现场写进经历层 obs（时光回溯的锚，可续、可被游移提起）。"""
+        routes = []
+        token = _camera_routes.set(routes)
+        original_token = _camera_original.set(text)
+        try:
+            return self._chat_turn(text, image, routes)
+        finally:
+            _camera_original.reset(original_token)
+            _camera_routes.reset(token)
+
+    def _chat_turn(self, text, image, routes):
         dh = self.dh
         reaction = None
         image_file = None
@@ -1476,7 +1490,12 @@ class ChatServer:
                 prompt += "\n" + self.VOICE_TOOL_NOTE
                 # 用户明确要看文字时收走语音工具——模型在工具面前经常
                 # 忽略「用户刚说要文字」的上下文，闸门比提示词可靠
-                if self.TEXT_REQ_RE.search(text):
+                from vision.local import capability
+                if (not image and "摄像头" in text and capability(text)):
+                    # 明确的摄像头短问句直接取证，防止模型丢掉问题或只输出工具标记。
+                    raw = self._look_camera(text).split("\n【看过画面后的最新状态】", 1)[0]
+                    pending = []
+                elif self.TEXT_REQ_RE.search(text):
                     prompt += ("\n【本轮禁用语音】用户明确表示想看文字，"
                                "这一轮不要调用 send_voice，直接用文字回复。")
                     messages = [{"role": "system", "content": prompt},
@@ -1496,6 +1515,9 @@ class ChatServer:
                         raw, pending = self._run_voice_agent(messages)
                     finally:
                         self._inflight_epoch = self._inflight_question = None
+                if re.search(r"<tool_call\b", raw or "", re.I):
+                    # 不执行正文中的伪工具调用，也不把它写回聊天记录。
+                    raw = "刚才没能拿到可靠的工具结果，请再试一次。"
                 reply, _ = parse_appraisal(raw)  # 旧格式只剥标签，不重复计入
                 # 语音合成不挡回话（2026-11-15 用户报「生成语音太慢」的解法）：
                 # 文字先回，合成挪后台线程——好了写回听缓存 + 经历层 told，
@@ -1569,6 +1591,10 @@ class ChatServer:
                     dh.qrouter.learn(learn_hint, text, t=now)
                 except Exception:              # noqa: BLE001
                     pass
+            route_label = " / ".join(routes)
+            route_oid = ((hear_out_reply or {}).get("obs_ids") or [voice_oid])[0]
+            if route_label and route_oid:
+                dh.store.set_meta("camera_route:" + str(route_oid), route_label)
             snap = mood_snapshot(dh)
             dh.save_affect()           # 情绪状态+墙钟锚持久化（隔夜衰减靠它）
             dh.store.commit()          # 消息即落盘（commit 后 PASSIVE checkpoint）
@@ -1577,7 +1603,7 @@ class ChatServer:
         # 轮询发现 state.last_told 超前就回填缺口——刷新杀掉在途请求后，
         # 回复生成完也能自动补上（2026-11-15「切识海丢回复」的防复发）
         rec2 = dict(role="xiaoxing", text=reply, mood=snap, flags=flags,
-                    reaction=reaction,
+                    reaction=reaction, camera_route=route_label,
                     sources=srcs, used_memory=used_memory, offline=offline,
                     stale=stale, cited=list(self.last_cited), late=late,
                     user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
@@ -1655,14 +1681,19 @@ class ChatServer:
     CAM_FRAME_MAX_BYTES = 4 * 1024 * 1024
 
     def _look_camera(self, question, timeout=None):
-        """看一眼：挂请求 -> 等前端抓帧 -> 视觉模型描述 -> 亲眼经历入库。
+        """看一眼：挂请求 -> 等前端抓帧 -> 本地确认或视觉模型描述 -> 亲眼经历入库。
 
         任何一环失败都返回诚实的「看不到」文案（绝不编造），不抛异常——
         工具循环里抛错会打断整轮对话。"""
+        from vision.local import inspect_scene
+        routes = _camera_routes.get()
+        if routes is None:
+            routes = []
         evt = threading.Event()
         req = {"id": uuid.uuid4().hex[:12],
                "question": (question or "").strip()[:200],
                "frame": None, "err": None, "evt": evt}
+        req["pair"] = True
         with self._camera_lock:
             self._camera_req = req
         got = evt.wait(self.CAM_LOOK_TIMEOUT_S if timeout is None else timeout)
@@ -1670,6 +1701,7 @@ class ChatServer:
             if self._camera_req is req:
                 self._camera_req = None      # 过期请求下架，长轮询不再拿到
         if not got or not req["frame"]:
+            routes.append("摄像头未取得画面")
             return req["err"] or "（这会儿看不到——页面没开着，或没给摄像头授权）"
         try:
             from vision.look import DEFAULT_QUESTION, describe_image
@@ -1680,8 +1712,36 @@ class ChatServer:
                 # 别让它对着黑帧猜「摄像头没开」
                 q += ("（前端测得画面平均亮度只有 %.0f/255，近乎全黑——如果不是真的"
                       "关着灯，最可能是摄像头授权没成功或镜头被挡住）" % lum)
-            desc = describe_image(req["frame"], question=q, timeout=60)
+            original = _camera_original.get()
+            local, reason, observations = inspect_scene(
+                original or req["question"], req.get("previous"), req["frame"])
+            facts = list(observations.values())
+            note = ""
+            if local:
+                routes.append("本地识别")
+            elif facts:
+                from vision.grounding import select_evidence
+                try:
+                    local = select_evidence(self.llm, req["question"], facts, original)
+                except Exception:
+                    # 超时、格式错误都不等于需要发图。只向用户说明已确认的部分。
+                    routes.append("本地 → 文字判断失败（未传图）")
+                    note = "文字判断暂时不可用，我只能确认："
+                    local = "".join(facts)
+                if local and not note:
+                    routes.append("本地 → 文字模型（未传图）")
+                elif not local:
+                    routes.append("本地 → 文字模型 → 视觉大模型（缺少细节）")
+                    q = ("根据摄像头画面回答用户的问题：" +
+                         (original or req["question"] or DEFAULT_QUESTION) +
+                         "。本地初步检出" + "".join(facts) + "请以画面为准，简短回答。")
+            else:
+                # 没有稳定事实，文字模型没有可用的证据。
+                routes.append(f"本地 → 视觉大模型（{reason if reason != '需要进一步理解' else '无稳定结果'}）")
+            desc = local or describe_image(req["frame"], question=q, timeout=60)
         except Exception as exc:               # noqa: BLE001
+            if routes:
+                routes[-1] += " · 失败"
             return "（画面拿到了，但看不了：%s）" % str(exc)[:100]
         with self.dh.store.lock:
             ents = ",".join(dict.fromkeys(
@@ -1689,7 +1749,19 @@ class ChatServer:
             self.dh.store.add_obs(time.time(), "perceive", "image",
                                   "[摄像头] %s" % desc, source="自己",
                                   rel=0, seg_bnd=0.0, entity=ents)
+            from vision.affect import observe
+            apr = observe(self.dh, observations, time.time(), evaluate=bool(local))
+            if local:
+                before = self.dh.affect.state.a
+                if apr is not None and apply_appraisal(self.dh, apr, "", visual=True) is not None:
+                    self.dh.save_affect()
+                    change = self.dh.affect.state.a - before
+                    routes[-1] += f" · 视觉唤醒 {change:+.3f}"
+                else:
+                    routes[-1] += " · 已习惯"
             self.dh.store.commit()
+        if local:
+            return DirectReply(note + desc)
         # 工具调用发生在首轮评价之后，只评估新画面，不重放用户原话。
         if desc and self.llm.configured():
             apr = self._assess_event("", desc)
@@ -1709,12 +1781,12 @@ class ChatServer:
                 req = self._camera_req
                 if req is not None:
                     return {"pending": True, "id": req["id"],
-                            "question": req["question"]}
+                            "question": req["question"], "pair": req["pair"]}
             if time.time() >= deadline or self._stop.is_set():
                 return {"pending": False}
             time.sleep(0.05)
 
-    def camera_frame(self, req_id, data_uri=None, err=None, lum=None):
+    def camera_frame(self, req_id, data_uri=None, err=None, lum=None, previous=None):
         """前端回传一帧（或一个失败原因）。id 对不上 = 过期请求，拒收。"""
         with self._camera_lock:
             req = self._camera_req
@@ -1739,6 +1811,10 @@ class ChatServer:
                     req["err"] = "（帧太大）"
                 elif raw is not None:
                     req["frame"] = data_uri
+                    if (req["pair"] and isinstance(previous, str)
+                            and len(previous) <= 1024 * 1024
+                            and previous.startswith("data:image/jpeg;base64,/9j/")):
+                        req["previous"] = previous
                     try:
                         req["lum"] = max(0.0, min(255.0, float(lum)))
                     except (TypeError, ValueError):
@@ -1838,7 +1914,8 @@ class ChatServer:
         with self.dh.store.lock:
             cleared = self.dh.store.get_meta("chat_window_cleared_at")
             cleared = float(cleared) if cleared else None
-            sql = ("SELECT obs_id, source, payload, t, channel FROM obs "
+            sql = ("SELECT obs_id, source, payload, t, channel, "
+                   "(SELECT value FROM meta WHERE key='camera_route:' || obs_id) AS camera_route FROM obs "
                    "WHERE kind IN ('told','perceive') AND channel IN ('text','voice','image') "
                    "AND source IN ('用户','小星')")
             params = []
@@ -1859,7 +1936,7 @@ class ChatServer:
                 continue
             item = dict(role="user" if r["source"] == "用户" else "xiaoxing",
                         text=r["payload"], t=r["t"], channel=r["channel"],
-                        oid=r["obs_id"])
+                        oid=r["obs_id"], camera_route=r["camera_route"])
             if r["channel"] == "image":
                 m = re.match(r"\[图片:([^\]]+)\]\s*(.*)", r["payload"], re.S)
                 if m:

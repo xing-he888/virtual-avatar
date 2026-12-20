@@ -306,6 +306,7 @@ function addBubble(role, text, extra) {
     if (extra.stale) meta.appendChild(chip("stale", "引用的是已失效信息"));
     (extra.sources || []).slice(0, 2).forEach(
       s => meta.appendChild(chip("src", "来源：" + s)));
+    if (extra.camera_route) meta.appendChild(chip("src", "视觉 · " + extra.camera_route));
     if (extra.used_memory) meta.appendChild(chip("src", "用了记忆"));
     if (extra.offline) meta.appendChild(chip("offline", "离线模式"));
     if (extra.corrected) meta.appendChild(chip(extra.corrected.changed ? "ok" : "src",
@@ -442,6 +443,7 @@ async function send() {
       addBubble("xiaoxing", "（调用模型失败：）" + (data.message || "接口异常"),
                 { mood: { emoji: "😔", p: 0, a: 0 } });
     } else if (data.voice || data.text_visible === false) {
+      if (data.camera_route) showToast("视觉 · " + data.camera_route);
       // 纯语音条回合（模型自己选不配文字，2026-11-15）：文字先不上屏——
       // 语音条由后台合成落库后经对账回填自动补上（微信式体验）。
       // 思考泡不撤（用户反馈：加载泡闪断像卡死）——它转成「语音在路上」
@@ -2304,12 +2306,12 @@ function workerSleep(ms) {
   });
 }
 
-async function grabFrame() {
+async function grabFrame(pair) {
   // 整个抓帧包一层 7s 死线（Worker 计时不受后台节流）：任何一环悬挂——
   // 授权弹窗没人答、video.play() 在某些内核不起播——都被打断。要么出帧，
   // 要么如实报错，绝不吃掉后端 8s 的等待窗口。
   return Promise.race([
-    _grabFrame(),
+    _grabFrame(pair),
     workerSleep(7000).then(() => ({ err: "抓帧超时" })),
   ]);
 }
@@ -2327,7 +2329,7 @@ function frameLum(cv) {
   return Math.round(s / (d.length / 4));
 }
 
-async function _grabFrame() {
+async function _grabFrame(pair) {
   let stream;
   try {
     // 授权弹窗被忽略/设备卡死时 getUserMedia 会永远悬挂——6s 竞赛超时
@@ -2338,7 +2340,14 @@ async function _grabFrame() {
   } catch (e) {
     return { err: "摄像头打不开（" + (e.name || e.message || "未授权") + "）" };
   }
-  let cv;
+  let cv, previous;
+  function sample(source, width, height) {
+    const small = document.createElement("canvas");
+    small.width = Math.min(width, 480);
+    small.height = Math.round(small.width * height / width);
+    small.getContext("2d").drawImage(source, 0, 0, small.width, small.height);
+    return small.toDataURL("image/jpeg", 0.8);
+  }
   try {
     const track = stream.getVideoTracks()[0];
     if (window.MediaStreamTrackProcessor) {
@@ -2353,6 +2362,7 @@ async function _grabFrame() {
         if (!r || r.done || !r.value) break;
         if (frame) frame.close();
         frame = r.value;
+        if (pair && i === 1) previous = sample(frame, frame.displayWidth, frame.displayHeight);
       }
       if (!frame) return { err: "摄像头打开了但一帧都没来——最可能是 macOS 没给摄像头"
           + "权限（系统设置→隐私与安全性→摄像头，允许小星），或镜头被挡" };
@@ -2380,6 +2390,10 @@ async function _grabFrame() {
         }
         await workerSleep(500);
         const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+        if (pair) {
+          previous = sample(video, vw, vh);
+          await workerSleep(120);
+        }
         cv = document.createElement("canvas");
         cv.width = Math.min(768, vw);
         cv.height = Math.round(cv.width * vh / vw);
@@ -2388,7 +2402,7 @@ async function _grabFrame() {
         video.remove();
       }
     }
-    return { data: cv.toDataURL("image/jpeg", 0.8), lum: frameLum(cv) };
+    return { data: cv.toDataURL("image/jpeg", 0.8), lum: frameLum(cv), previous };
   } finally {
     stream.getTracks().forEach((t) => t.stop());    // 用完即关：摄像头灯灭
   }
@@ -2409,8 +2423,8 @@ async function cameraLoop() {
         let body;
         try {
           camToast(true);                             // 非阻塞提示：灯+角标都让用户知情
-          const fr = await grabFrame();               // 授权拒绝/没摄像头也如实上报
-          body = fr.err ? { err: fr.err } : { data: fr.data, lum: fr.lum };
+          const fr = await grabFrame(s.pair);               // 授权拒绝/没摄像头也如实上报
+          body = fr.err ? { err: fr.err } : { data: fr.data, lum: fr.lum, previous: fr.previous };
         } catch (capErr) {
           body = { err: "抓帧失败（" + (capErr.message || capErr) + "）" };
         } finally {

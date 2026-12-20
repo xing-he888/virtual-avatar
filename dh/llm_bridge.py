@@ -286,7 +286,7 @@ def parse_appraisal(reply):
         return reply, None
 
 
-def apply_appraisal(dh, apr, user_text, already_sourced=False):
+def apply_appraisal(dh, apr, user_text, already_sourced=False, *, visual=False):
     """把评价落到情绪系统（drive 注入，锁外算、锁内应用由调用方保证）。
 
     LLM 没给评价时退回小词典——离线模式全走词典；在线模式词典只是兜底。
@@ -341,7 +341,7 @@ def apply_appraisal(dh, apr, user_text, already_sourced=False):
         sal = min(1.0, max(0.0, emo_gate(dh.affect.state,
                                          surprise=float(apr.novelty),
                                          attention=1.0) * _boost))
-        dh.store.add_obs(time.time(), "infer", "appraisal",
+        dh.store.add_obs(time.time(), "infer", "visual_appraisal" if visual else "appraisal",
                          json.dumps({"desirability": round(apr.desirability, 2),
                                      "agency": apr.agency,
                                      "novelty": round(apr.novelty, 2),

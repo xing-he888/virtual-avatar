@@ -3,7 +3,7 @@
 
 三模块分工（不写一个文件到底）：
     policy.py   路由策略    分支条件全部读记忆/心智状态，纯函数、可单测
-    nodes.py    节点实现    guard→perceive→recall→plan→compose→affect→finish→speak
+    nodes.py    节点实现    guard→perceive→recall→plan→compose→affect→generate→finish→speak
     graph.py    图与执行器  节点表/锁边界/epoch 协议/begin-run 拆分；describe() 可视
 
 对外入口与旧 dh/turn.py 完全一致（run/begin）；dh/turn.py 现在只是

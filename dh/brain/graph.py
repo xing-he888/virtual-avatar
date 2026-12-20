@@ -14,14 +14,13 @@
                                                                    │
                                         affect ◄───────────────────┘
                                           │        （出锁的 compose 回来先验 epoch）
-                                       finish ──► speak ──► END
+                                       generate ──► finish ──► speak ──► END
 
 锁的边界由节点表第二列决定，runner 只在边界处 acquire/release；
-compose 是唯一出锁节点（LLM 那 3-10 秒不持锁，用户随时插话）。
+compose 和 generate 的模型请求均不持锁。
 
 epoch 中断协议（外部递增整数，CLI 输入泵与 web on_chat 各自维护）：
-    compose 出锁前记住它，回来先比对；不一致就丢弃结果、跳过 affect/finish
-    ——用户的话已在 perceive 落盘，丢的只是「小星的回答」。
+    评价和正文请求返回后分别检查 epoch，打断不撤销已经入账的感知和情绪。
 
 begin/run 拆成两次调用是给双线程用的：
     输入泵： st = begin(dh, text, ...)     → 立刻 commit，回去读下一句
@@ -38,8 +37,9 @@ GRAPH = (
     ("perceive", True),
     ("recall", True),
     ("plan", True),
-    ("compose", False),        # ← 唯一出锁节点
+    ("compose", False),
     ("affect", True),
+    ("generate", False),
     ("finish", True),
     ("speak", False),
 )
@@ -55,6 +55,7 @@ _LIMBIC_FACE = {
     "plan": "右脑：talkativeness（defer/terse 腿路）+ patience（prompt_line 约束）",
     "compose": "右脑：directness（点查措辞）+ patience（defer 用语轮换）",
     "affect": "右脑本体：<appraisal> → appraise_to_pad → OU 驱动注入",
+    "generate": "按更新后的情绪生成正文",
     "finish": "",
     "speak": "右脑：四出口（语音韵律 rate/pitch/energy + tone）",
 }
@@ -102,9 +103,7 @@ def run(dh, text, llm_chat=None, vision_desc=None, epoch=None,
     """跑一轮。返回 dict，字段与旧 dh/turn.run 完全一致（调用方不用改），
     另加 route / route_why 两个观测字段（主图这轮走了哪条腿、为什么）。
 
-    epoch / epoch_now：外部打断协议。出锁的 compose 回来若发现
-    `epoch != epoch_now()`，结果作废——跳过 affect/finish，只留下已经
-    commit 过的「用户原话」。CLI 的输入泵和 web 的 on_chat 共用同一套。
+    epoch / epoch_now：打断时丢弃尚未提交的结果。
 
     resume：已由 begin() 跑过 guard+perceive 的状态。给了就跳过这两个节点
     （否则同一句话会写两条 obs —— 实测踩过）。

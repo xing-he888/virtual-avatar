@@ -26,7 +26,6 @@
       候选池有条目就必然填满 k_gate（实测「嗯」也拿到 hits=7），
       所以判据只能是「这句话值不值得回应」。
 """
-import re
 
 from ..limbic.disposition import disposition   # 右脑的调制面（唯一情绪来源）
 from ..core.tick import looks_like_question

@@ -590,6 +590,9 @@ body.rail-locked .side-toggle:hover { color: var(--dim); background: transparent
 .detail .state-chip {
   font-size: var(--fs-note, 13px); padding: 3px 11px; margin-left: 0;
 }
+#moodDynamics { width: 100%; font-size: var(--fs-caption, 12px); color: var(--dim); }
+#moodDynamics div { display: flex; justify-content: space-between; padding: 3px 0; }
+#moodDynamics output { color: var(--text); font-variant-numeric: tabular-nums; }
 .detail .sub { white-space: normal; line-height: 1.6; text-align: center; }
 .detail-toggle {
   position: fixed; top: 27px; right: 26px; z-index: 45;

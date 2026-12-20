@@ -20,6 +20,7 @@ import numpy as np
 
 from .. import config
 from . import rhythm
+from .modulation import DEFAULT, Regulation
 
 PAD_DIM = 3
 
@@ -88,7 +89,7 @@ class OUDynamics:
     mu: np.ndarray = field(default_factory=lambda: config.EMO_MU.copy())
 
     def step(self, s: PAD, dt_min: float, drive: Optional[PAD] = None,
-             rng: Optional[np.random.Generator] = None) -> PAD:
+             rng: Optional[np.random.Generator] = None, noise_limit=None) -> PAD:
         rng = rng or np.random.default_rng()
         v = s.as_array()
         th, sg = self.theta, self.sigma
@@ -100,7 +101,10 @@ class OUDynamics:
             w_drive = np.maximum(1.0 - a, config.EMO_DRIVE_MIN)
             mean = mean + drive.as_array() * w_drive
         sd = np.sqrt(sg ** 2 * (1 - a ** 2) / (2 * np.maximum(th, 1e-9)))
-        return PAD.from_array(mean + sd * rng.standard_normal(PAD_DIM)).clipped()
+        noise = sd * rng.standard_normal(PAD_DIM)
+        if noise_limit is not None:
+            noise = np.clip(noise, -noise_limit, noise_limit)
+        return PAD.from_array(mean + noise).clipped()
 
     def mean_revert(self, s: PAD, dt_min: float) -> PAD:
         """无噪声的均值回归：s -> mu + (s-mu)·exp(-theta·dt)。
@@ -234,6 +238,18 @@ class AffectSystem:
     # epoch 即得固定小时——确定性纪律在昼夜节律下的延伸：噪声进 seed，
     # 时刻进 clock，两者都可注入。
     clock: Callable[[], float] = time.time
+    regulation: Regulation = DEFAULT
+    slow: Optional[PAD] = None
+    last_mode: Optional[str] = None
+
+    def __post_init__(self):
+        if self.slow is None:
+            self.slow = self.state
+
+    def recall_state(self):
+        w = self.regulation.memory_weight
+        return self.state * (1 - w) + self.slow * w
+
     # 并发约定：state 只允许**整对象替换**（tick/decay/mean_revert 都是重新
     # 赋值 self.state），不许原地改字段——锁外的读者（web defer 闸门、前端
     # 轮询）靠这条拿到完整的新旧快照之一，不会撕裂读。要改字段先整体换。
@@ -282,28 +298,17 @@ class AffectSystem:
         else:
             _ = apr
         drive = drive + self.buf.drain(self.t_ms)
-        self.state = self.dyn.step(self.state, dt_ms / 60000.0, drive, rng)
+        self.state = self.dyn.step(self.state, dt_ms / 60000.0, drive, rng, self.regulation.noise_limit)
         self._log(dt_ms)
         return dict(t_ms=self.t_ms, p=self.state.p, a=self.state.a,
                     d=self.state.d)
 
-    def shock(self, delta: PAD):
-        """情绪冲击：一次性评价事件（被骂/被夸/意外）全量落进状态，带饱和。
-
-        为什么不走 drive 路径：drive 在 OU 步进里乘 (1-a)≈0.15 的阻尼——
-        那是为 tick 内部的小 novelty 评价设计的（阻尼防抖）。但人的现象
-        学是「被狠骂一记当场变脸，然后慢慢恢复」——冲击该一次到位，
-        衰减交给之后的 decay。形态：shock（瞬时跳变）+ decay（慢恢复），
-        正是人的情绪事件曲线。
-
-        饱和（习惯化）：同方向已经拉满时，同向冲击效果递减——已经狂喜
-        时再被夸不会更开心；反方向冲击不受影响（狂喜时被骂照样重）。
-        逐维：effective = delta × (1 − sign(delta)·state)。
-        """
+    def shock(self, delta: PAD, novelty=1.0):
+        """显式冲击默认全强度。语言评价另传意外程度，保留同向饱和。"""
+        n = float(np.clip(novelty, 0, 1))
         cur = self.state.as_array()
-        dv = delta.as_array()
-        sat = np.where(dv > 0, np.clip(cur, 0.0, 1.0), np.clip(-cur, 0.0, 1.0))
-        eff = dv * (1.0 - sat)
+        eff = [self.regulation.impulse(v, d, n)
+               for v, d in zip(cur, delta.clipped().as_array())]
         self.state = PAD.from_array(cur + eff).clipped()
         self.t_ms += 1000.0
         self._log(1000.0)
@@ -326,7 +331,7 @@ class AffectSystem:
 
         代价：零。mean_revert 是一次 exp()。
 
-        短间隔（≤ EMO_STEP_MS）仍走随机步——那时候人就在旁边，
+        短间隔（< EMO_STEP_MS）仍走随机步——那时候人就在旁边，
         情绪该有点自然抖动。
 
         昼夜节律：两条路步进前都 refresh_mu——短间隔 mu 取此刻；长间隔
@@ -335,10 +340,10 @@ class AffectSystem:
         dt_ms = max(float(dt_ms), 0.0)
         if dt_ms <= 0.0:
             return self.state
-        if dt_ms <= config.EMO_STEP_MS:
+        if dt_ms < config.EMO_STEP_MS:
             self.refresh_mu()
             self.state = self.dyn.step(self.state, dt_ms / 60000.0,
-                                       PAD(), self.rng)
+                                       PAD(), self.rng, self.regulation.noise_limit)
         else:
             # 长间隔：一次均值回归到「此刻」的基线。mu 刷成终点时刻的——
             # 情绪记忆的半衰期只有分钟级（theta 0.10~0.15/min），昼夜偏移
@@ -361,6 +366,9 @@ class AffectSystem:
         但也不能一条不留——`estimate_theta_*` 与前端曲线都要读它。600 条
         足够拟合（c0/c1/c2 只需 3 个滞后），也够画出最近 10 小时的状态。
         """
+        # 只有状态推进时才更新，轮询和多次检索不会加速心境变化。
+        w = math.exp(-dt_ms / (1000 * self.regulation.memory_seconds))
+        self.slow = self.slow * w + self.state * (1 - w)
         self.log.append(dict(t_ms=self.t_ms, dt=dt_ms, p=self.state.p,
                              a=self.state.a, d=self.state.d))
         if len(self.log) > 600:

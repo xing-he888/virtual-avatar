@@ -30,6 +30,16 @@ function applyMood(m) {
   // 照片/手绘头像模式：情绪只走色相和辉光（光球的呼吸），不把脸换回 emoji
   if (!$("avatar").querySelector("img,svg")) $("avatar").textContent = m.emoji;
   $("moodLabel").textContent = "心情：" + m.label;
+  if ($("moodDynamics") && Number.isFinite(m.slow_p)) {
+    const signed = v => (v > 0 ? "+" : "") + v.toFixed(2);
+    $("instantP").value = signed(m.p);
+    $("slowP").value = signed(m.slow_p);
+    $("recallP").value = signed(m.recall_p);
+    $("speechMode").value = ({
+      defer: "轻声应答", terse: "简短", normal: "自然", elaborate: "展开"
+    })[m.mode] || "—";
+    $("moodDynamics").hidden = false;
+  }
   trail.push({ p: m.p, a: m.a });
   if (trail.length > 90) trail.shift();
   drawDial();
@@ -285,6 +295,13 @@ function addBubble(role, text, extra) {
     const meta = document.createElement("div");
     meta.className = "meta";
     if (extra.mood) meta.appendChild(chip("", `P ${extra.mood.p > 0 ? "+" : ""}${extra.mood.p} · A ${extra.mood.a > 0 ? "+" : ""}${extra.mood.a}`));
+    if (extra.reaction) {
+      const {p, a} = extra.reaction;
+      const changes = [];
+      if (p) changes.push("愉悦度 " + (p > 0 ? "+" : "") + p.toFixed(2));
+      if (a) changes.push("唤醒度 " + (a > 0 ? "+" : "") + a.toFixed(2));
+      if (changes.length) meta.appendChild(chip("src", "本轮 " + changes.join(" · ")));
+    }
     if (extra.think) meta.appendChild(chip("think", "认真想了想"));
     if (extra.stale) meta.appendChild(chip("stale", "引用的是已失效信息"));
     (extra.sources || []).slice(0, 2).forEach(

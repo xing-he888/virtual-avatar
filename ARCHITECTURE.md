@@ -40,7 +40,8 @@
 | | `working_mem.py` | 工作记忆，4 槽硬上限，挤掉显著性最低的 |
 | | `conflict.py` | 六信号冲突检测器 + 慢系统（显式 token 预算，默认不启动） |
 | | `offline.py` | 第 7 步：巩固（自我叙事）+ 心智游移（联想写回 rel=3） |
-| **limbic/**（右脑） | `emotion.py` | 情绪状态机：PAD + OCC/顺序评价 + OU 精确离散化 + 四出口。LLM 只指认评价维度（<appraisal>），数学负责结论。基线 mu = 性格 base_mu + 昼夜偏移（每步 refresh_mu）；长间隔回归贴「终点时刻」的基线。不变量「一句话至多一个效价来源」：hear 词典效价≠0 时本句的 apply_appraisal 整体跳过（CLI 离线/已解析问句不再双计，web/CLI 同判据） |
+| **limbic/**（右脑） | `modulation.py` | Regulation 参数、冲击增益与表达模式迟滞 |
+| | `emotion.py` | 情绪状态机：PAD + OCC/顺序评价 + OU 精确离散化 + 四出口。LLM 只指认评价维度（`<appraisal>`），数学负责结论。基线 mu = 性格 base_mu + 昼夜偏移（每步 refresh_mu）；长间隔回归贴「终点时刻」的基线。不变量「一句话至多一个效价来源」：hear 词典效价≠0 时本句的 apply_appraisal 整体跳过（CLI 离线/已解析问句不再双计，web/CLI 同判据） |
 | | `rhythm.py` | 昼夜节律：mu(t) = 基线 + amp·cos(2π(h−peak)/24)，24h 周期、有界、极值可查表（谷在凌晨、峰在午后到傍晚）；基线热更新走 AffectSystem.set_base_mu（塑形后立即生效，不等重启） |
 | | `disposition.py` | 右脑→大脑的调制器：mood/focus/talkativeness/directness/patience/breadth 七面进控制流（gate=情节编码门已接 obs.salience）；大脑只从这里拿情绪。**已知保留项（用户裁决 2026-11-14，暂不实现）**：①情绪淹没→缄默腿——骂哭态对有内容的继续谩骂仍走回话腿（只有 defer/terse 约束），缺「说不出话」；②编码强度的唤醒项单调无倒 U——只有「记得更牢」没有「淹没时脑子空白」。两处设计已在会话中评估过，等用户点头再接 |
 | | `persona.py` | 兼容 shim → dh/growth（性格系统已升级为成长层） |
@@ -62,9 +63,9 @@
 | **extract/** | `rules.py` | Tier 0 抽取：正则 + 别名表 + 关系检测（零成本确定性）；`normalize_value` 是 Tier 0/1 共用的值归一口 |
 | | `llm.py` | Tier 1 抽取：五道闸门（schema/时态/值落地/谓词白名单/置信），宁可漏记不可编造 |
 | **brain/** | `policy.py` | 主图的路由策略（大脑）：ack/defer/fast/offline/llm 五条腿，分支条件全部读记忆/心智状态，纯函数可单测 |
-| | `nodes.py` | 主图节点实现（原 turn.py）：plan 调 policy.decide 定路由，compose 出锁执行五条腿 |
+| | `nodes.py` | 主图节点实现（原 turn.py）：plan 调 policy.decide 定路由，compose 直接应答或请求评价，affect 更新情绪并组装提示词，generate 出锁生成正文 |
 | | `graph.py` | 主图执行器：节点表/锁边界/epoch 协议/begin-run 拆分；`describe()` 可打印 |
-| 平级 | `config.py` | 全部工程参数，每个数标出处（[SUMMARY §x] 等研究文档锚点） |
+| 平级 | `config.py` | 通用参数，情绪调控的独立参数见 limbic/modulation.py |
 | | `context.py` | 检索上下文的唯一收集点：一次收集（A 精确/B 语义/C 图）多处消费，与排版分离 |
 | | `llm_bridge.py` | 记忆上下文 → 系统提示词；情绪 → 语气指令；`respond()` 薄封装指向 dh/brain；`LateExtractor` 后台补记 |
 | | `turn.py` | 兼容 shim：begin/run/_trust 原样可用，实现已搬进 dh/brain/ |
@@ -75,14 +76,14 @@
 ```
 用户说话
   └→ ChatServer.on_chat()
-       ├→ dh.hear(text)            # 1-4 步：感知/注意/检索/评估（情绪更新）
+       ├→ dh.hear(text)            # 用户原话先落盘，准备走模型时推迟效价评价
        ├→ 分歧裁决                  # 有挂起的分歧时：「确定」→ 翻转 / 「不改」→ 作废；
        │                            # 确认与否认都是整句匹配（fullmatch），
        │                            # search 会被「电话是…」「不改脾气」误伤
        ├→ 动态修正检查              # 「不对，其实是…」→ 过质疑门 → 改记忆或反问确认
        ├→ 快路径：parse_question    # 事实问句 → SQLite 点查，微秒级，0 token
-       ├→ 慢路径：llm_bridge.build_system_prompt
-       │     记忆上下文（来源分级措辞）+ 情绪语气指令 → LLMClient.chat
+       ├→ 在线生成：assess_event(text, vision_desc) → apply_appraisal
+       │     └→ build_system_prompt（记忆、更新后的情绪和语气）→ 正文或工具循环
        ├→ dh.hear(reply, speaker="小星")   # 6 步：自己说的话也记
        ├→ store.commit()           # 消息即落盘（WAL + PASSIVE checkpoint）
        └→ 后台 LateExtractor       # 正则没吃下的句子 → LLM 五道闸门 → 补记
@@ -112,12 +113,37 @@
        └→ 挂出看请求（内存槽 + Event）→ 页面常驻的 /api/camera/poll
             长轮询立刻取走 → getUserMedia 抓一帧（抓完立即停轨道，摄像头灯灭）
             → POST /api/camera/frame → vision/look.py describe_image
-            → 描述作为工具结果回到模型，同时写 obs(perceive/rel=0) 亲眼经历
+            → 描述写 obs(perceive/rel=0)，只评价新画面，再把观察结果交回模型
   帧只在内存过一道、不落盘（摄像头≠聊天发图，用户没选择让这张图留盘）；
   页面没开 / 没授权 / 坏帧 → 模型得到诚实的「看不到」，绝不编造。
-  历史注：CLI 时代（main.py）摄像头由关键词表触发（VISION_WORDS if-else），
-  web 版已工具化交给模型决策；vision/camera.py 是 Windows 时期的服务端
-  cv2 抓帧旧实现，macOS 上没有 TCC 授权不可用，保留仅作参考。
+  终端入口 main.py 仍依赖 vision/camera.py，网页通过浏览器获取画面。
+
+## 情绪调控与验证
+
+`dh/limbic/modulation.py` 的 `Regulation` 保存可替换的工程初值。每个 `AffectSystem` 可单独指定配置。
+
+| 环节 | 当前行为 | 调整入口 |
+|---|---|---|
+| 事件冲击 | 同向刺激逐渐饱和。反向刺激随已有情绪强度减弱，意外程度影响增益 | `reversal`、`ordinary_gain` |
+| 自然恢复 | 对话间隙限制每维随机偏移，间隔达到 60 秒后走确定性均值回归 | `noise_limit`、`config.EMO_STEP_MS` |
+| 记忆检索 | 慢状态按指数平滑，检索时混合即时与慢状态，影响语义召回偏向和宽度 | `memory_seconds`、`memory_weight` |
+| 说话模式 | 进入和退出使用不同阈值，减少临界点附近反复切换 | `mode_margin` |
+
+模型评价失败时由词典兜底。已由词典计入的句子跳过重复评价，小星复述情绪词也不会再次触发词典。
+日志中的评价值描述事件本身，气泡显示本轮初次评价实际造成的变化，侧栏显示当前状态。
+回复写回、时间流逝或后续摄像头观察都可能使两处读数不同。
+
+`dh/core/tick.py` 在既有 `meta.affect_state` 中增加 `slow` 和 `mode`。
+旧记录缺少这两项时，从已保存的 PAD 初始化慢状态，首次计算模式时不使用历史迟滞。
+终端在评价前已收集检索上下文，网页普通生成路径在评价后组装上下文，两端的检索时点仍有差异。
+
+### 如何复核
+
+- `tests/test_brain_graph.py` 检查先评价、后生成，以及直接点查时跳过生成。
+- `tests/test_perception.py` 用临时库和模拟模型检查画面评价、旧标签去重和摄像头返回顺序。
+- `tests/test_regulation.py` 检查反向冲击、三组话语阈值、自然波动和重启恢复。
+  固定输入 P = −0.60、冲击 +1、意外程度 0.20 时，默认配置得到 P = −0.292。
+  这是函数级对照样例，真实对话的输入由模型评价决定。
 
 ## 前端两条硬约定（踩过坑，别回退）
 
@@ -157,10 +183,10 @@
    闪光灯记忆效应）/ 塑形更重（persona.shape 加权）+ 游移偏爱（offline 种子）。
    不写、不删任何经历行。
 4. **来源分级 L0-L4 → 措辞**（我看到 / 你告诉过我 / 听X说 / 我猜）；过期 → 降级措辞；弃权放最后。
-5. **LLM 只在最后一步出现**——点查/语义/扩散都是数学；LLM 抽取值必须逐字落地于原文。
+5. **本地检索与模型评价分开**。点查、语义检索、图扩散在本地执行。LLM 抽取值必须逐字落地于原文。
 6. **同种子同结果**：连情绪噪声都进 seed；昼夜节律的时刻进可注入的
    `affect.clock`（测试传固定 epoch）；确定性哈希嵌入（不用内置 hash()）。
-7. 每个参数在 `config.py` 里标出处；被真实数据推翻的参数不在代码里。
+7. 通用参数见 `config.py`，调控参数见 `limbic/modulation.py`。调整默认值时同步验证边界行为。
 8. **一句问话只落一条 obs**：问句被 tick 跳过写回（问句不断言），原话由
    `_ensure_heard()` 补底；此后调用 `dh.ask(text, record=False)`，
    否则同一秒会写两条一模一样的经历。

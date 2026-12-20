@@ -6,25 +6,19 @@
     guard      锁定   自报家门 / 问句解析（parse_question 唯一一次）
     perceive   锁定   dh.hear + 问句留底 + 可信度  →  **立刻 commit**
     recall     锁定   三路检索一次（collect_context）
-    plan       锁定   policy.decide 定路由 + 组装 prompt
-    compose    出锁   ack/defer/fast/llm/offline 五条腿三选一执行 ← 唯一秒级节点
-    affect     锁定   <appraisal> 落情绪
+    plan       锁定   policy.decide 定路由
+    compose    出锁   直接应答或请求事件评价
+    affect     锁定   落情绪 + 组装 prompt
+    generate   出锁   生成正文
     finish     锁定   自己的话入记忆 + 边界提交 →  commit
     speak      出锁   TTS 派发（丢线程）
 
-与旧 turn.py 的差异只有两处，行为逐条对齐：
-    * plan 不再用 if 链硬编码走向，改为调用 brain/policy.decide——
-      「记忆存取控制 agent」的决策集中在一份可单测的纯函数里；
-    * compose 按 st["route"] 分派（ack/defer 两腿与 try_fast/llm/offline
-      的降级链与旧逻辑一字不差）。
 """
-import json
 import time
 
 from . import policy
-from .. import config
 from .. import llm_bridge
-from ..context import collect_context, render_memory_block
+from ..context import collect_context
 from ..core.tick import looks_like_question
 
 # ---------------------------------------------------------------- 小工具
@@ -141,18 +135,7 @@ def node_recall(dh, st):
 
 
 def node_plan(dh, st):
-    """决定走哪条腿（policy.decide：决策读记忆状态），并把 prompt 组装好。
-
-    prompt 组装的范围：ack/defer/offline 三条腿不需要（离线没有 RAG 可拼）；
-    fast 腿**也**预组装——点查命中时那 ~300 µs 排版是已知的浪费价，
-    换的是「弃权降级」不用在锁外补一次锁内排版（compose 出锁了，
-    临时拿锁排版会拉长临界区）。两害相权取其轻。
-
-    **情绪在这里第一次改控制流**（不只是措辞）：policy 判 defer
-    （说不动）且这句话值是应答词时，不再花 3-10 秒调 LLM 硬凑一段话——
-    按人的样子应一声就完了。这不是偷懒优化：实测「发困/低落」状态下
-    强行让模型展开，产出的是最长、最不像的那种。
-    """
+    """先决定走哪条腿，等情绪更新后再组装生成提示词。"""
     st["route"], st["route_why"] = policy.decide(dh, st)   # try_fast/disp 已落回 st
     if st.get("nurture") and st["route"] != "ack":
         # 教养指令优先于普通对话（仅次于自报家门）：直接应答，性格移动
@@ -160,15 +143,6 @@ def node_plan(dh, st):
         st["route"], st["route_why"] = "nurture", "教养指令：%s%+d" % (
             st["nurture"]["trait"], st["nurture"]["direction"])
         return {}
-    if st["route"] in ("ack", "defer", "offline"):
-        return {}                          # 离线没有 RAG 可拼；ack/defer 不需要
-    # 走 LLM 的话（含 fast 弃权降级）先把 prompt 备好（组装要读 ctx，所以在锁内）
-    if st.get("llm_chat") is not None:
-        prompt = llm_bridge.build_system_prompt(dh, st["text"], ctx=st["ctx"],
-                                                parsed=st["parsed"])
-        if st.get("vision_desc"):
-            prompt += "\n\n【你眼睛此刻看到的画面】" + st["vision_desc"]
-        st["prompt"] = prompt
     return {}
 
 
@@ -244,17 +218,10 @@ def node_compose(dh, st):
                 return {}
         # 没答上/没解析出：线索照学（finish 落库），落回完整 LLM
     if st.get("llm_chat") is not None:
-        try:
-            raw = (st["llm_chat"](st["prompt"], st["text"]) or "").strip()
-        except Exception as exc:       # noqa: BLE001  网络抖动不能杀生成线程：
-            st["llm_error"] = str(exc)[:200]   # 回复留空，finish 的离线兜底接住
-            raw = ""
-        st["raw"] = raw
-        st["reply"], st["apr"] = llm_bridge.parse_appraisal(raw)
-        st["flags"], st["sources"], st["cited"] = [], [], []
-        st["used_memory"], st["stale"] = True, False
-        st["leg"] = ("llm_error" if st.get("llm_error")
-                     else "fast_fallback_llm" if route == "fast" else "llm")
+        st["generate"] = True
+        if not st.get("valence_sourced"):
+            st["apr"] = llm_bridge.assess_event(
+                dh, st["llm_chat"], st["text"], st.get("vision_desc"))
         return {}
     st["reply"], meta = llm_bridge.offline_reply(dh, st["text"], record=False)
     st["flags"], st["sources"], st["cited"] = [], [], []
@@ -270,6 +237,31 @@ def node_affect(dh, st):
         return {}
     llm_bridge.apply_appraisal(dh, st.get("apr"), st["text"],
                                already_sourced=st.get("valence_sourced", False))
+    if st.get("generate"):
+        dh.save_affect()
+        dh.store.commit()
+        prompt = llm_bridge.build_system_prompt(dh, st["text"], ctx=st["ctx"],
+                                                parsed=st["parsed"])
+        if st.get("vision_desc"):
+            prompt += "\n\n【你眼睛此刻看到的画面】" + st["vision_desc"]
+        st["prompt"] = prompt
+    return {}
+
+
+def node_generate(dh, st):
+    """只生成正文，兼容旧模型附带的标签但不再次计入。"""
+    if st.get("generate"):
+        try:
+            raw = (st["llm_chat"](st["prompt"], st["text"]) or "").strip()
+        except Exception as exc:       # noqa: BLE001  网络抖动不能杀生成线程：
+            st["llm_error"] = str(exc)[:200]   # 回复留空，finish 的离线兜底接住
+            raw = ""
+        st["raw"] = raw
+        st["reply"], _ = llm_bridge.parse_appraisal(raw)
+        st["flags"], st["sources"], st["cited"] = [], [], []
+        st["used_memory"], st["stale"] = True, False
+        st["leg"] = ("llm_error" if st.get("llm_error")
+                     else "fast_fallback_llm" if st["route"] == "fast" else "llm")
     return {}
 
 
@@ -312,5 +304,5 @@ def node_speak(dh, st):
 
 
 _NODE_FN = dict(guard=node_guard, perceive=node_perceive, recall=node_recall,
-                plan=node_plan, compose=node_compose, affect=node_affect,
+                plan=node_plan, compose=node_compose, affect=node_affect, generate=node_generate,
                 finish=node_finish, speak=node_speak)

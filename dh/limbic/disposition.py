@@ -26,11 +26,11 @@
 不用学习参数——学出来的映射没法在代码里 review，也没法解释「为什么
 这会儿它话少」。
 """
-import math
 
 import numpy as np
 
 from .. import config
+from .modulation import DEFAULT
 
 
 def _clip(x, lo=0.0, hi=1.0):
@@ -84,13 +84,7 @@ class Disposition:
         八个状态实测一次都没进过——敷衍分支是死代码。现在改按「说不说得动」
         单独判：低唤醒（困）或持续低落时，话语量本来就会塌到 0.3 以下。
         """
-        if self.talkativeness < 0.30:
-            return "defer"
-        if self.talkativeness < 0.45 or self.p < -0.55:
-            return "terse"
-        if self.talkativeness > 0.72 and self.p > 0.25:
-            return "elaborate"
-        return "normal"
+        return DEFAULT.speech_mode(self.talkativeness, self.p)
 
     def _label(self):
         """一个词概括此刻状态（给日志和提示词用）。
@@ -169,6 +163,10 @@ def disposition(dh, surprise=0.0, attention=1.0):
     两段之后**必须**再重算一次 mode/label（同一处纪律，段②同样会跨过
     阈值，比如用户让他少说话把 talkativeness 压到 0.30 以下 → defer 腿）。"""
     d = Disposition(dh.affect.state, surprise=surprise, attention=attention)
+    # 注意力和表情仍读即时状态，检索的方向和宽度对短时波动不那么敏感。
+    recall = dh.affect.recall_state()
+    d.mood = recall.p
+    d.breadth = _clip(1.0 + 0.45 * recall.a, 0.6, 1.5)
     g = getattr(dh, "growth", None)
     if g is not None:
         # ---- 段①：性格（经历塑形的结果）
@@ -187,8 +185,8 @@ def disposition(dh, surprise=0.0, attention=1.0):
                 d.talkativeness = _clip(d.talkativeness + tb.get("talkativeness", 0.0))
                 d.patience = _clip(d.patience + tb.get("patience", 0.0))
                 d.breadth = _clip(d.breadth + tb.get("breadth", 0.0), 0.6, 1.5)
-        d.mode = d._mode()
-        d.label = d._label()
+    d.mode = dh.affect.regulation.speech_mode(
+        d.talkativeness, d.p, dh.affect.last_mode)
     return d
 
 

@@ -12,6 +12,21 @@
 
 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
+## 本次进度 · 情绪调控第一阶段
+
+普通在线对话已改为先评价事件、再生成回复。每轮通常多一次模型请求。
+上传图片随文字一起评价，摄像头在拿到新画面后单独评价。离线聊天继续使用本地词典。
+
+打开聊天页右侧「此刻」，可以比较即时愉悦度、持续心境、回忆倾向和最近表达。
+例如连续输入批评和赞美，观察即时反应与较慢的心境如何分别变化。
+「最近表达」显示最近记录的表达倾向，实际回复还会受模型和上下文影响。
+
+- **已完成**　反向刺激缓冲、随机波动限幅、说话模式迟滞、检索平滑和跨重启恢复。沿用现有 SQLite 表。
+- **已验证**　离线测试覆盖文字、模拟图片与摄像头、阈值波动和重启。真实模型的连续对话体验仍需验证。
+- **下一步**　对比不同事件下的表达恢复速度，再评估注意力、推理和自主决策的调控。多情绪共存尚未实现。
+
+参数位置、测试样例与实现边界见[情绪调控说明](ARCHITECTURE.md#情绪调控与验证)。
+
 ## 快速开始
 
 ```bash
@@ -29,9 +44,8 @@ python main.py
 # 离线演示：六个场景跑通全部记忆/情绪/成长机制（不调任何 API）
 python demo_memory_flow.py
 
-# 全量检验：11 个套件直跑（不调任何 API）
-.venv/bin/python tests/test_growth.py     # 其余 test_*.py 同款
-.venv/bin/python tests/test_challenge.py  # 质疑门 / 分歧裁决与会话层接线
+# 离线回归。语义相关测试需要本地 models/bge-small-zh-v1.5
+for test in tests/test_*.py; do .venv/bin/python "$test" || break; done
 ```
 
 右上角 ⚙ 配置 API Key（或 `.env` 写 `ALIYUN_APIKEY`）。**没有 Key 也能用**：
@@ -114,7 +128,7 @@ dh/                   心智系统本体（六层，见 ARCHITECTURE.md）
 web/                  server.py（HTTP 薄层）+ chat_service.py（服务层）+ static/（前端）
 voice/                CosyVoice 封装 + 语气表（tone → instruct 指令）+ 情绪韵律后处理
 vision/               摄像头 → 多模态模型描述
-tests/                离线检验（.venv/bin/python tests/test_*.py 直跑，10 套件 464 项断言）
+tests/                离线检验（运行方式见快速开始）
 data/                 记忆库（运行时生成，已 gitignore）；access.log/desktop.log
                       是诊断仪的留痕（页面刷新/渲染崩溃），只记诊断事件可随时删
 ```

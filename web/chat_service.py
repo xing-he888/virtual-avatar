@@ -27,9 +27,9 @@ if ROOT not in sys.path:
 
 from dh import DigitalHuman, MemoryStore  # noqa: E402
 from dh import config  # noqa: E402
-from dh.llm_bridge import (apply_appraisal, build_system_prompt,
+from dh.llm_bridge import (apply_appraisal, assess_event, build_system_prompt,
                            llm_route_question, offline_reply,
-                           parse_appraisal, register_owner_if_intro)  # noqa: E402
+                           parse_appraisal, register_owner_if_intro, tone_block)  # noqa: E402
 from dh.core.tick import looks_like_question  # noqa: E402
 from dh.growth import creed as creed_mod      # noqa: E402  三观信条（第四本账）
 from dh.growth import reflect as reflect_mod  # noqa: E402  表达自反思
@@ -143,6 +143,9 @@ def mood_snapshot(dh):
     sp = dh.affect.outlets()["speech"]
     return dict(p=round(p, 3), a=round(a, 3), d=round(d, 3),
                 label=pad_label(p, a, d), emoji=pad_emoji(p, a),
+                slow_p=round(dh.affect.slow.p, 3),
+                recall_p=round(dh.affect.recall_state().p, 3),
+                mode=dh.affect.last_mode,
                 rate=sp["rate"], pitch=sp["pitch"], energy=sp["energy"],
                 lang=dh.affect.outlets()["language"])
 
@@ -764,7 +767,7 @@ class ChatServer:
         """跑 langgraph 工具循环。返回 (最终文本, 待合成的语音请求列表)。
 
         语音不在循环里合成——send_voice 只登记 (content, tone)，真正的合成
-        放在 caller 解析完 <appraisal>、PAD 更新之后，语气才对得上这一轮。
+        放在工具循环结束后，以便包含摄像头等后续感知。
 
         网关不支持 tools / 图编译失败 / 循环异常 -> 纯文本回退（语音降级为
         关键词触发）。"""
@@ -1144,6 +1147,12 @@ class ChatServer:
             lines.append("现在记着：你是我的%s" % pred)
         return "改好了：" + "；".join(lines) + "。" if lines else None
 
+    def _assess_event(self, text, vision):
+        return assess_event(
+            self.dh, lambda system, event: self.llm.chat(
+                system, event, temperature=0.1, max_tokens=2000, timeout=12),
+            text, vision)
+
     def on_chat(self, text, image=None):
         """一轮对话。image 是用户发来的图片（data URI）——先看、作为
         rel=0 亲眼经历入记忆，再带着「看到了什么」进对话。
@@ -1152,6 +1161,7 @@ class ChatServer:
         插话立刻进入下一轮；被插断的那句答完会带 late 标记回来，
         打断现场写进经历层 obs（时光回溯的锚，可续、可被游移提起）。"""
         dh = self.dh
+        reaction = None
         image_file = None
         vision_desc = None
         vision_err = None
@@ -1174,7 +1184,8 @@ class ChatServer:
             # 会走 LLM 的话先听成「中性」——情绪改由 LLM 按性格的评价驱动
             # （慢路径里 apply_appraisal），词典只在离线/快路径兜底，避免双重计入。
             # 带图片的消息必须走慢路径（点查「看不见」图）
-            will_llm = (self.llm.configured()
+            has_visual = bool(vision_desc) and self.llm.configured()
+            will_llm = has_visual or (self.llm.configured()
                         and (image_file is not None
                              or not self.VOICE_REQ_RE.search(text))
                         and not (dh.qrouter.route(text)
@@ -1381,7 +1392,7 @@ class ChatServer:
         fast = None
         learn_hint = None
         with dh.store.lock:
-            parsed = dh.qrouter.route(text)
+            parsed = None if has_visual else dh.qrouter.route(text)
             if parsed is not None and looks_like_question(text):
                 # record=False：问句的原话上面 _ensure_heard 已经留下底了，
                 # 再让 ask 写一遍就会在同一秒落两条一样的 obs
@@ -1392,7 +1403,7 @@ class ChatServer:
                                 sources=srcs, stale=bool(ans.stale),
                                 degraded=bool(ans.degraded), used_memory=True,
                                 cited=list(ans.fact_ids))
-        if fast is None and self.llm.configured() and parsed is None \
+        if fast is None and not has_visual and self.llm.configured() and parsed is None \
                 and looks_like_question(text) \
                 and ("我" in text or dh.ex.find_entities(text)):
             # 2.5 L2 问句解析兜底：L0/L1 没路由出来且句里有可查主体 → 问一次
@@ -1425,7 +1436,7 @@ class ChatServer:
             # 此刻说不动 + 这句话本身没内容（解析不出结构、认不出实体、短）
             # → 不花 3-10 秒调 LLM 硬凑，按人的样子应一声。CLI 侧早已有，
             # 这里补齐「情绪改控制流」在网页端的最后一处缺位。
-            if mind_policy.should_defer(dh, text, parsed, True):
+            if not has_visual and mind_policy.should_defer(dh, text, parsed, True):
                 reply = mind_policy.defer_line(dh)
                 # used_memory=False：敷衍一声没引用记忆，别让前端挂「用了记忆」徽章
                 flags, srcs, used_memory, stale = [], [], False, False
@@ -1437,7 +1448,19 @@ class ChatServer:
                 # 决定调用与否（想听你说话/发条语音/它自己判断应景），音频零落盘。
                 # 记忆上下文锁内取好，LLM 在锁外飞——插话随时进来
                 resume = self._resume_context(text)
+                apr = None
+                if not val_sourced:
+                    apr = self._assess_event(text, vision_desc)
+                # 只测本次冲击，排除等待模型时的自然衰减、插话和后续答话。
                 with dh.store.lock:
+                    before = dh.affect.state
+                    delta = apply_appraisal(dh, apr, text, already_sourced=val_sourced)
+                    after = dh.affect.state
+                    if delta is not None:
+                        reaction = dict(p=round(after.p - before.p, 2),
+                                        a=round(after.a - before.a, 2))
+                        dh.save_affect()
+                        dh.store.commit()
                     prompt = build_system_prompt(dh, text)
                 prompt += self._divergence_note()
                 if resume:
@@ -1473,9 +1496,7 @@ class ChatServer:
                         raw, pending = self._run_voice_agent(messages)
                     finally:
                         self._inflight_epoch = self._inflight_question = None
-                reply, apr = parse_appraisal(raw)
-                # 情绪先落定（LLM 按性格的评价 -> PAD drive），快照才带上它
-                apply_appraisal(dh, apr, text, already_sourced=val_sourced)
+                reply, _ = parse_appraisal(raw)  # 旧格式只剥标签，不重复计入
                 # 语音合成不挡回话（2026-11-15 用户报「生成语音太慢」的解法）：
                 # 文字先回，合成挪后台线程——好了写回听缓存 + 经历层 told，
                 # 前端的对账回填机制会自动把语音条补画出来（凭 voice_id 从
@@ -1556,6 +1577,7 @@ class ChatServer:
         # 轮询发现 state.last_told 超前就回填缺口——刷新杀掉在途请求后，
         # 回复生成完也能自动补上（2026-11-15「切识海丢回复」的防复发）
         rec2 = dict(role="xiaoxing", text=reply, mood=snap, flags=flags,
+                    reaction=reaction,
                     sources=srcs, used_memory=used_memory, offline=offline,
                     stale=stale, cited=list(self.last_cited), late=late,
                     user_oid=((hear_out or {}).get("obs_ids") or [None])[0],
@@ -1667,6 +1689,15 @@ class ChatServer:
             self.dh.store.add_obs(time.time(), "perceive", "image",
                                   "[摄像头] %s" % desc, source="自己",
                                   rel=0, seg_bnd=0.0, entity=ents)
+            self.dh.store.commit()
+        # 工具调用发生在首轮评价之后，只评估新画面，不重放用户原话。
+        if desc and self.llm.configured():
+            apr = self._assess_event("", desc)
+            with self.dh.store.lock:
+                if apply_appraisal(self.dh, apr, "") is not None:
+                    self.dh.save_affect()
+                    self.dh.store.commit()
+                    return desc + "\n【看过画面后的最新状态】" + tone_block(self.dh)
         return desc
 
     def camera_poll(self, wait_s=None):

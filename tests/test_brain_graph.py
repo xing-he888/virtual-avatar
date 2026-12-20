@@ -82,7 +82,10 @@ calls = []
 out = run(dh, "你觉得生活有什么意义", llm_chat=mock_llm(calls))
 ok(out["route"] == "llm", "route=llm", out["route_why"])
 ok(out["leg"] == "llm", "leg=llm", out["leg"])
-ok(len(calls) == 1, "LLM 恰好一次", "n=%d" % len(calls))
+ok(len(calls) == 2, "先评价再生成", "n=%d" % len(calls))
+ok("<appraisal>" in calls[0][0] and "<appraisal>" not in calls[1][0]
+   and "【当前状态】" in calls[1][0], "评价与正文提示词分离")
+ok(out["nodes"].index("affect") < out["nodes"].index("generate"), "先更新情绪")
 ok(out["reply"] == "好呀。", "<appraisal> 标签被剥离", out["reply"])
 ok(dh.affect.state.p > p0, "评价落情绪：P 抬升",
    "%+.2f→%+.2f" % (p0, dh.affect.state.p))
@@ -94,7 +97,7 @@ out = run(dh, "你觉得老王这个人怎么样", llm_chat=mock_llm(calls))
 ok(out["route"] == "fast", "计划腿 fast（问句启发式判成 病情 问句）",
    out["route_why"])
 ok(out["leg"] == "fast_fallback_llm", "实际腿：弃权降级 LLM", out["leg"])
-ok(len(calls) == 1 and out["reply"] == "好呀。", "降级后由 LLM 生成")
+ok(len(calls) == 2 and out["reply"] == "好呀。", "降级后由 LLM 生成")
 
 # ---------------------------------------------------------------- 5 ack 腿
 print("\n[5] ack：自报家门登记属主")

@@ -10,9 +10,7 @@
   - 宿主能力经 ToolContext 注入（related_for/set_ui/look_camera），
     本文件与 ChatServer 解耦：可单独测试、可被未来的独立进程复用。
 
-语音特殊性：send_voice 只登记不合成——这一轮的 <appraisal> 还没解析，
-此刻的 PAD 还是上一轮的情绪；合成放到 agent 循环结束、apply_appraisal
-之后（caller 做），语气才对得上。
+语音由调用方在工具循环结束后按最新情绪合成。
 """
 import operator
 import json

@@ -47,8 +47,7 @@ def send_voice(
         text_visible: 语音条旁是否同时显示一行文字。默认 false=纯语音条；仅当内容里有必须让用户看的文字信息（数字、地址、要抄写的内容）时填 true
         tone: 用哪种语气说这条语音。可选值 neutral/happy/sad/angry/soft/loud/slow/fast/robot。不填按你此刻的心情自动定；想表达反讽、冷淡、强撑平静这类「言不由衷」时，显式指定跟心情不一样的语气
     """
-    # 声明层不执行：真正的合成在 agent 循环结束、<appraisal> 解析完、
-    # PAD 更新之后（语气才对得上这一轮）。这里只登记。
+    # 这里只登记，工具循环结束后按最新情绪合成。
     return json.dumps({"queued": True, "content": content,
                        "tone": (tone or "").strip(),
                        "text_visible": bool(text_visible)},
@@ -234,7 +233,7 @@ class ToolContext:
 def run_tool(name, args, ctx, user_text=""):
     """统一执行口：返回 tool 角色的 content 字符串。
 
-    send_voice 特殊：返回登记 JSON（合成挪到 appraisal 之后）；
+    send_voice 特殊：返回登记 JSON（工具循环后合成）；
     其余工具直接产出回话文本。未知工具诚实回话，不让模型猜。"""
     args = args or {}
     if name == send_voice.name:

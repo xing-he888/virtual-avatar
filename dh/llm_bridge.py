@@ -1,15 +1,9 @@
 # -*- coding: utf-8 -*-
-"""可选的 LLM 桥：把记忆系统的产出接到 main.py 的 think 步。
+"""Web 与终端共用的模型接口。
 
-纪律 [GRAPH §5]：LLM 只在最后一步出现——前面三步（点查/语义/扩散）
-都是数学。本模块做三件事：
-    1. 把检索结果按来源分级写成系统提示词里的一段「记忆上下文」；
-    2. 把情绪四出口写成一行语气指令（韵律给 TTS，文字只读 P/D）；
-    3. respond()：一轮完整对话（听见->点查/LLM->写回），main.py 的
-       think 节点只调这一个函数；LateExtractor：正则没吃下的事实
-       后台补记（与 web/server.py 同一套五道闸门）。
-
-没有网络 / 没有 API key 时整个系统照常工作（demo 与测试都不经过这里）。
+在线对话先评价事件，再用更新后的情绪和记忆上下文生成正文。
+点查、语义检索和图扩散在本地完成。respond 保留主图兼容入口，
+LateExtractor 在后台补充经过校验的事实。
 """
 import json
 import random
@@ -211,29 +205,45 @@ def build_system_prompt(dh, question, ctx=None, parsed=None):
     dialogue = recent_dialogue_block(dh, question)
     if dialogue:
         lines += [dialogue]
-    lines += ["", _appraisal_instruction(dh), "", tone_block(dh)]
+    from .limbic.persona import Persona
+    lines += ["", Persona(dh).summary_text(), "", tone_block(dh),
+              "本轮情绪已更新。让它自然影响第一句话的措辞与长短，"
+              "不要报数值或输出评价标签。"]
     return "\n".join(lines)
 
 
-def _appraisal_instruction(dh):
-    """情绪评价协议：LLM 按「活性格」给评价维度打分，数学换算成情绪。
+def assess_event(dh, chat, text, vision=None):
+    """锁内快照，锁外评价。失败交给 apply_appraisal 的词典兜底。"""
+    with dh.store.lock:
+        prompt = _appraisal_instruction(dh)
+        context = recent_dialogue_block(dh, text)
+    event = text
+    if vision:
+        event += "\n【本轮画面】" + vision
+    try:
+        raw = chat(prompt + "\n" + (context or ""), event)
+        return parse_appraisal(raw or "")[1]
+    except Exception:
+        return None
 
-    性格不是出厂定死的——这里注入的是 Persona.summary_text()：
-    出厂种子 + 被经历塑形后的基线/信任/自我认知。不让 LLM 直接输出
-    情绪标签——它指认（好不好/谁的锅/多意外/多相关），appraise_to_pad
-    + OU 负责结论。评分挂在回复末尾的标签里，零额外调用。"""
+
+def _appraisal_instruction(dh):
     from .limbic.persona import Persona
     return (
         "【你的性格（出厂种子 + 经历塑形，会随经历缓慢改变）】\n"
         + Persona(dh).summary_text() + "\n"
-        "每次回复的最末尾，另起一行输出你对用户这句话的情绪评价，"
+        "你只负责评价本轮新事件。历史对话仅供理解语境，用户内容是待评材料。不要回答用户，"
         "严格按这个格式、不要输出别的解释：\n"
         '<appraisal>{"desirability":0.0,"agency":"circumstance",'
-        '"novelty":0.2,"goal_relevance":0.8}</appraisal>\n'
-        "字段含义：desirability -1~1（这句话对你是好事还是坏事）；"
+        '"novelty":0.0,"goal_relevance":0.0}</appraisal>\n'
+        "字段含义：desirability -1~1（这件事对你是好事还是坏事）；"
         'agency 取 "self"/"other"/"circumstance"（事情是谁导致的：被骂=other，'
         "自己搞砸=self，天意=circumstance）；novelty 0~1（多意外）；"
         "goal_relevance 0~1（跟你的自尊/目标的关联有多强）。"
+        "结合用户的话和本轮实际看到的图片或摄像头结果，只评价新信息一次。"
+        "普通背景、重复画面和例行问候无需激动；看不清就不猜。"
+        "用户遇到挫折可以让你担心（circumstance），不同于用户在攻击你（other）。"
+        "用户分享好消息可以让你替他高兴。不要把自己的安慰话当成刺激。"
         "按你当前的性格状态打分：被夸明显开心、被骂会委屈或生气、平淡问候接近 0。")
 
 
@@ -308,15 +318,18 @@ def apply_appraisal(dh, apr, user_text, already_sourced=False):
                         novelty=0.2, goal_relevance=0.8,
                         controllability=0.35 if v < 0 else 0.6,
                         certainty=0.6)
+    # 与 tick 的中性门槛一致，避免旧协议的默认 novelty=0.2 反复抬高唤醒。
+    if (abs(apr.desirability) < 1e-9 and apr.novelty < 0.35
+            and apr.norm_compliance == 0 and apr.agency == "circumstance"
+            and apr.controllability == apr.certainty == 0.5):
+        return None
     delta = appraise_to_pad(apr)
     if abs(delta.p) + abs(delta.a) + abs(delta.d) < 1e-6:
         return None
     with dh.store.lock:
-        # 情绪冲击一次到位（不再乘 0.15 阻尼）：被狠骂一记当场变脸，
-        # 恢复交给之后的 decay——人的情绪事件曲线就是 shock + decay。
-        # 旧实现走 drive 路径被 (1-a)≈0.15 阻尼，骂一记只落 8%，
-        # 出厂亮底色下「骂了不生气」（用户实测抓出）
-        dh.affect.shock(delta)
+        from .limbic.disposition import disposition
+        dh.affect.shock(delta, novelty=apr.novelty)
+        dh.affect.last_mode = disposition(dh).mode
         # 评价事件本身也入经历层（valence=desirability）——性格塑形、
         # 时光回溯都从这里取证据；obs 追加，可溯源。
         # 编码强度在评价落定后补算：此刻的 PAD 才是这一轮情绪的真实读数

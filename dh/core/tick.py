@@ -88,6 +88,10 @@ class DigitalHuman:
                 self.affect.state = PAD(float(st["p"]), float(st["a"]),
                                         float(st["d"])).clipped()
                 self._affect_wall = float(st["wall"])
+                self.affect.slow = self.affect.state
+                if "slow" in st:
+                    self.affect.slow = PAD(*map(float, st["slow"])).clipped()
+                self.affect.last_mode = st.get("mode")
             except (ValueError, TypeError, KeyError):
                 pass
         from .working_mem import WorkingMemory
@@ -176,7 +180,8 @@ class DigitalHuman:
         """情绪状态 + 墙钟锚写入 meta（跨重启持久，配合墙钟同步）。"""
         self.store.set_meta("affect_state", json.dumps(
             dict(p=self.affect.state.p, a=self.affect.state.a,
-                 d=self.affect.state.d, wall=time.time())))
+                 d=self.affect.state.d, wall=time.time(),
+                 slow=self.affect.slow.as_array().tolist(), mode=self.affect.last_mode)))
 
     # ------------------------------------------------ 对外入口
     def hear(self, text, speaker="用户", t=None, valence=None):
@@ -186,7 +191,8 @@ class DigitalHuman:
         # 时间先走：距上次的真实时间差里，情绪已经演化（隔夜回基线）
         self._sync_affect_wall(t)
         if valence is None:
-            valence = self.valence_fn(text)
+            # 自己的答话仍写入经历，但复述用户的情绪词不算新的外界刺激。
+            valence = 0.0 if speaker == "小星" else self.valence_fn(text)
         # 一句话至多一个效价来源（审查 P1-2）：本句效价 ≠0（词典兜底或调用
         # 方显式传入）即视为已入账——情绪与成长证据都由这一笔承担，同一轮
         # 的 apply_appraisal(already_sourced=True) 整体跳过。标记随 **本句
@@ -200,6 +206,7 @@ class DigitalHuman:
         self.sensory.append(dict(text=text, speaker=speaker, t=t, valence=valence,
                                  is_question=looks_like_question(text)))
         rec = self.tick()
+        self.affect.last_mode = disposition(self).mode
         rec["valence_sourced"] = sourced
         return rec
 

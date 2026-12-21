@@ -14,10 +14,12 @@ sim.py 在内存中为静态 XML 加入自由底盘、两只隐藏差速驱动�
 
 ## 小星语音驾驶 · Xiaoxing AI
 
-双击「小星语音驾驶.command」，等待 Ready。按住 V 说话，松开发送。也可轻按 V 开始、再按一次结束。H 开关免按模式，开启时等待说话，停顿约 0.85 秒自动提交，最长约 10 秒。模型思考、播报或执行期间暂停免按收音。空格立即刹车并关掉免按，V 可中断旧动作重新提问。T 播放合成语音演示（走模型服务，会产生调用），R 重置，Esc 退出。多个窗口时请使用 Xiaoxing AI。
+双击「小星语音驾驶.command」，等待 Ready 后默认进入常驻唤醒模式（`WAKE: SLEEP`）：直接喊「小星」或「瓦力」即可唤醒并进入 15 秒连续对话窗口（`WAKE: ACTIVE`），也可连说「小星，往前走半米」。播报或运动期间说「停 / 停下 / 停停停 / 别动」或喊唤醒词可触发语音急停与打断。按 `H` 在 `WAKE → DIRECT → OFF` 三种模式间切换；按住或轻按 `V` 手动说话；空格立即急停并作废当前轮（保留监听模式）；`T` 播放合成语音演示，`R` 重置，`Esc` 退出。多个窗口时请使用 Xiaoxing AI。
 
-本机 Whisper base 识别中文，优先 MacBook 内置麦克风。转写和本次模拟会话的上下文发送给 web/api_settings.local.json 配置的模型，可能产生费用。聊天通过 DigitalHuman.hear 使用内存库，退出后不写入日常聊天数据库。转写和回复会在终端显示。Tingting 在本机播报。首次运行需下载 Whisper 权重，并安装 torch、openai-whisper、openai、scipy、sounddevice、soundfile 等项目依赖。
+本机 Whisper base 使用中性中文提示识别语音，优先 MacBook 内置麦克风，ASR 与大脑分为独立线程池运行。对话已接入完整 `dh.brain` 主图（`begin`/`run` + `epoch` 打断安全 + 后台 `affect_clock`/`idle` + `LateExtractor`），并使用独立持久化目录 `data/walle_sim/walle_sim.db`（与日常聊天库 `data/xiaoxing.db` 及其 `chroma/`、`persona.md` 隔离）。默认采用单次前台大模型调用以降低语音延迟，并将主图计算的 `prosody`（情绪语速/语气）映射到本机 Tingting 播报（设 `WALLE_TTS=cosyvoice` 可切换可选 CosyVoice3 后端，合成与播放已解耦防打断复活）。
 
-模型决定是否运动，程序仅校验动作类型、数值和长度。最多四步，前后每步最多 2 米、左右转每步最多 360 度。无摄像头或路径规划。识别和模型可能判断错误，仅限仿真。网络失败时停止，不回退到固定口令。
+启动就绪（非 `OFF` 模式）后会按历史间隔主动打招呼；空闲游移（`IDLE_WANDER_S`）产生的联想会回注下一轮对话，并在冷却（默认 180 秒）且非静默时段（23:00–08:00）主动以「说起来… / 让我想起…」轻声搭话并打开 15 秒连续回复窗口。
 
-本地测试：在项目根目录运行 .venv/bin/python -m unittest discover -s robot。check_voice.py 另需网络、配置的模型和 macOS Tingting，不使用麦克风。
+模型决定是否运动，程序仅校验动作类型、数值和长度。最多四步，前后每步最多 2 米、左右转每步最多 360 度。无摄像头或路径规划。识别和模型可能判断错误，仅限仿真。网络失败或输出非法 JSON 时明确停下，不回退到固定口令。
+
+本地测试：在项目根目录运行 `.venv/bin/python -m unittest discover -s robot`。`check_voice.py` 另需网络、配置的模型和 macOS Tingting，不使用麦克风。

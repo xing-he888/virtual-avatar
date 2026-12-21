@@ -79,7 +79,7 @@ def describe():
 
 
 # ---------------------------------------------------------------- 执行器
-def begin(dh, text, llm_chat=None, vision_desc=None, epoch=None):
+def begin(dh, text, llm_chat=None, vision_desc=None, epoch=None, embodied=None):
     """只跑到 perceive 为止：听见 + 立刻落盘。~200 µs。
 
     **打断安全靠这一步**：用户在 worker 正算 LLM 的时候又说了句话，输入泵
@@ -89,9 +89,10 @@ def begin(dh, text, llm_chat=None, vision_desc=None, epoch=None):
         worker： run(dh, text, ..., resume=st) → 出锁计算，回来验 epoch
 
     begin 自己拿锁、自己放锁，不留给调用方——它必须是原子的。
+    embodied：可选具身适配器（机器人模式用），默认 None 完全不影响桌面/网页端。
     """
     st = dict(text=text, llm_chat=llm_chat, vision_desc=vision_desc,
-              epoch=epoch, t=time.time())
+              epoch=epoch, t=time.time(), embodied=embodied)
     with dh.store.lock:
         _NODE_FN["guard"](dh, st)
         _NODE_FN["perceive"](dh, st)
@@ -99,7 +100,7 @@ def begin(dh, text, llm_chat=None, vision_desc=None, epoch=None):
 
 
 def run(dh, text, llm_chat=None, vision_desc=None, epoch=None,
-        epoch_now=None, on_stale=None, resume=None):
+        epoch_now=None, on_stale=None, resume=None, embodied=None):
     """跑一轮。返回 dict，字段与旧 dh/turn.run 完全一致（调用方不用改），
     另加 route / route_why 两个观测字段（主图这轮走了哪条腿、为什么）。
 
@@ -107,6 +108,7 @@ def run(dh, text, llm_chat=None, vision_desc=None, epoch=None,
 
     resume：已由 begin() 跑过 guard+perceive 的状态。给了就跳过这两个节点
     （否则同一句话会写两条 obs —— 实测踩过）。
+    embodied：可选具身适配器（机器人模式用），默认 None 完全不影响桌面/网页端。
     """
     if resume is not None:
         st = resume
@@ -117,10 +119,14 @@ def run(dh, text, llm_chat=None, vision_desc=None, epoch=None,
         st.setdefault("epoch", epoch)
         st.setdefault("llm_chat", llm_chat)
         st.setdefault("vision_desc", vision_desc)
+        if embodied is not None:
+            st["embodied"] = embodied
+        else:
+            st.setdefault("embodied", None)
         skip = ("guard", "perceive")
     else:
         st = dict(text=text, llm_chat=llm_chat, vision_desc=vision_desc,
-                  epoch=epoch, t=time.time())
+                  epoch=epoch, t=time.time(), embodied=embodied)
         skip = ()
     locked = False
     walked = []
@@ -151,20 +157,24 @@ def run(dh, text, llm_chat=None, vision_desc=None, epoch=None,
                     sources=[], used_memory=False, stale=True,
                     hear_out=st.get("hear_out") or {}, cited=[], dropped=True,
                     route=st.get("route", ""), route_why="", deferred=False,
-                    nodes=walked)
-    return dict(reply=st.get("reply", ""),
-                mood=st.get("mood") or _nodes._mood(dh),
-                prosody=st.get("prosody") or {},
-                flags=st.get("flags") or [],
-                sources=st.get("sources") or [],
-                used_memory=bool(st.get("used_memory")),
-                stale=bool(st.get("stale")),
-                hear_out=st.get("hear_out") or {},
-                cited=st.get("cited") or [],
-                trust=(st.get("hear_out") or {}).get("trust"),
-                ctx=st.get("ctx") or {},
-                route=st.get("route", ""),
-                route_why=st.get("route_why", ""),
-                leg=st.get("leg", ""),
-                deferred=bool(st.get("deferred")),
-                nodes=walked)
+                    actions=[], nodes=walked)
+    out = dict(reply=st.get("reply", ""),
+               mood=st.get("mood") or _nodes._mood(dh),
+               prosody=st.get("prosody") or {},
+               flags=st.get("flags") or [],
+               sources=st.get("sources") or [],
+               used_memory=bool(st.get("used_memory")),
+               stale=bool(st.get("stale")),
+               hear_out=st.get("hear_out") or {},
+               cited=st.get("cited") or [],
+               trust=(st.get("hear_out") or {}).get("trust"),
+               ctx=st.get("ctx") or {},
+               route=st.get("route", ""),
+               route_why=st.get("route_why", ""),
+               leg=st.get("leg", ""),
+               deferred=bool(st.get("deferred")),
+               actions=st.get("actions") or [],
+               nodes=walked)
+    if st.get("llm_error"):
+        out["error"] = st["llm_error"]
+    return out

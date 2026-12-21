@@ -1,0 +1,298 @@
+"""Pure wake-word, emergency-stop, echo-suppression, and conversation window logic.
+
+Kept free of audio/MuJoCo/network imports so every edge case is directly unit-testable.
+"""
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+
+# Canonical names + Whisper Chinese homophones (deliberately excludes bare "小心").
+WAKE_ALIASES = r"(?:小星|小新|星星|星宝|晓星|小兴|瓦力|小瓦)"
+_GREETING = r"(?:(?:嗨|嘿|喂|哎|诶|哈喽|你好|您好)[，,、\s！!]*)"
+_PUNCT_RE = re.compile(r"[\s，,。！!？?、；;：:\"'“”‘’「」『』（）()\[\]【】~～·…—\-]+")
+_STRIP_EDGE_RE = re.compile(r"^[\s，,。！!？?、；;：:~～·…—\-]+|[\s，,。！!？?、；;：:~～·…—\-]+$")
+
+_WAKE_PREFIX_RE = re.compile(
+    rf"^(?:{_GREETING})?{WAKE_ALIASES}"
+    r"(?:[，,、\s！!]*(?:你好|您好))?"
+    r"(?:[，,、：:\s！!。？?]+|$|(?=(?:在吗|在不在|在呢|往前|向前|往后|向后|往左|向左|往右|向右|"
+    r"前进|后退|左转|右转|转弯|掉头|调头|转身|停|别动|站住|刹车|急停|暂停|快|请|帮我|给我)))"
+)
+_WAKE_ONLY_GREET_RE = re.compile(r"^(?:你好|您好|在吗|在不在|在呢|哈喽|嗨|嘿|喂)?$")
+_WAKE_TAIL_RE = re.compile(rf"[，,、\s]+{WAKE_ALIASES}[吧呀啊啦哦哈！!。]*$")
+
+_STOP_ITEM = r"(?:停下来|停下|停止|停住|急停|刹车|刹住|别动|不要动|不许动|站住|定住|暂停|停一停|停一下|停)"
+_STOP_CORE = rf"{_STOP_ITEM}(?:[，,、\s！!]*{_STOP_ITEM})*"
+_STOP_PREFIX = rf"^(?:(?:{_GREETING})?{WAKE_ALIASES}[，,、\s！!]*)?(?:请|帮我|给我|你|快点|快|赶紧|赶快|马上|立刻|立即|现在|原地|紧急|直接|[，,、\s！!])*"
+_STOP_SUFFIX = rf"(?:[，,、\s！!]*{WAKE_ALIASES})?[啊呀啦吧哦哈！!。，,\s]*$"
+_STOP_FULL_RE = re.compile(rf"{_STOP_PREFIX}{_STOP_CORE}{_STOP_SUFFIX}")
+_STOP_NEG_OR_META_RE = re.compile(
+    r"(?:别停|不要停|不用停|不停|没停|不会停|停了吗|停没停|为什么停|怎么停|如果停|假设停|比如停|他说停|她说停|我说停|你说停|叫.*停)"
+)
+
+_CTRL_VERB_RE = re.compile(
+    r"(?:前进|前行|直走|直行|往前|向前|前移|前挪|后退|倒退|倒车|往后|向后|退后|后撤|后移|后挪|"
+    r"左转|右转|转弯|转向|拐弯|掉头|调头|回头|转身|转个身|往左|向左|往右|向右|转左|转右|"
+    r"逆时针|顺时针|转一圈|转半圈|挪一下|挪一挪|动一下|走一下|退一下|转一下|"
+    r"刹车|刹住|急停|停下|停下来|停止|停住|别动|站住|暂停)"
+)
+
+# Common Whisper hallucinations on low-energy or silent Chinese audio.
+_HALLUCINATION_EXACT = frozenset({
+    "谢谢观看",
+    "感谢观看",
+    "字幕由amara.org社区提供",
+    "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+    "谢谢大家",
+    "点赞订阅",
+    "优优独播剧场",
+    "本期视频就到这里",
+})
+
+LISTEN_MODES = ("wake", "direct", "off")
+SLEEP = "SLEEP"
+ACTIVE = "ACTIVE"
+OFF = "OFF"
+
+
+def normalize_text(text: str) -> str:
+    """Lowercase and strip whitespace/punctuation for matching."""
+    if not isinstance(text, str):
+        return ""
+    return _PUNCT_RE.sub("", text).lower()
+
+
+def is_noise_transcript(
+    text: str,
+    *,
+    no_speech_prob: float = 0.0,
+    avg_logprob: float = 0.0,
+) -> bool:
+    """Reject empty, hallucinated, or highly repetitive Whisper silence outputs."""
+    norm = normalize_text(text)
+    if not norm:
+        return True
+    # Never filter out unambiguous or repeated emergency stops (e.g. "停下停下停下").
+    if is_emergency_stop(text):
+        return False
+    if no_speech_prob >= 0.72 and avg_logprob <= -0.8:
+        return True
+    if norm in _HALLUCINATION_EXACT:
+        return True
+    if len(norm) >= 6 and len(set(norm)) == 1:
+        return True
+    # Detect simple repeated 2-4 char loops like "哈哈哈哈哈哈" or "谢谢谢谢谢谢".
+    for unit_len in (2, 3, 4):
+        if len(norm) >= unit_len * 3:
+            unit = norm[:unit_len]
+            if unit * (len(norm) // unit_len) == norm[: unit_len * (len(norm) // unit_len)]:
+                return True
+    return False
+
+
+def is_emergency_stop(text: str) -> bool:
+    """Return True for unambiguous immediate stop commands."""
+    if not isinstance(text, str):
+        return False
+    raw = text.strip()
+    if not raw or _STOP_NEG_OR_META_RE.search(raw):
+        return False
+    if "?" in raw or "？" in raw:
+        return False
+    return bool(_STOP_FULL_RE.fullmatch(raw))
+
+
+def is_control_intent(text: str) -> bool:
+    """Detect whether text appears to contain a robot movement or stop request."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if is_emergency_stop(text):
+        return True
+    return bool(_CTRL_VERB_RE.search(text))
+
+
+def parse_wake(text: str) -> tuple[bool, str]:
+    """Check leading wake word and strip it.
+
+    Returns ``(woken, remainder)``:
+    - ``("小星")`` -> ``(True, "")``
+    - ``("小星，往前走半米")`` -> ``(True, "往前走半米")``
+    - ``("今天天气不错")`` -> ``(False, "")``
+    """
+    if not isinstance(text, str):
+        return False, ""
+    raw = text.strip()
+    if not raw:
+        return False, ""
+    match = _WAKE_PREFIX_RE.match(raw)
+    if match:
+        rest = _STRIP_EDGE_RE.sub("", raw[match.end():]).strip()
+        if _WAKE_ONLY_GREET_RE.fullmatch(normalize_text(rest)):
+            return True, ""
+        return True, rest
+    # Allow trailing wake word for direct short calls like "往前走半米，小星".
+    tail = _WAKE_TAIL_RE.search(raw)
+    if tail:
+        rest = _STRIP_EDGE_RE.sub("", raw[: tail.start()]).strip()
+        if rest:
+            return True, rest
+    return False, ""
+
+
+def _char_bigrams(s: str) -> set[str]:
+    if len(s) < 2:
+        return {s} if s else set()
+    return {s[i : i + 2] for i in range(len(s) - 1)}
+
+
+def is_echo(
+    text: str,
+    last_spoken: str,
+    *,
+    speaking: bool = False,
+    since_end: float = 999.0,
+    echo_window_s: float = 1.2,
+) -> bool:
+    """Detect whether transcript is likely the robot hearing its own TTS output.
+
+    Never suppresses unambiguous emergency stops.
+    """
+    if not speaking and since_end > echo_window_s:
+        return False
+    if not text or not last_spoken:
+        return False
+    if is_emergency_stop(text):
+        return False
+    norm_in = normalize_text(text)
+    norm_out = normalize_text(last_spoken)
+    if not norm_in or not norm_out:
+        return False
+    # If the user explicitly starts with a wake word and adds a command, allow it.
+    woken, rest = parse_wake(text)
+    if woken and rest and normalize_text(rest) not in norm_out:
+        return False
+    if len(norm_in) >= 2 and norm_in in norm_out:
+        return True
+    in_bg = _char_bigrams(norm_in)
+    out_bg = _char_bigrams(norm_out)
+    if not in_bg or not out_bg:
+        return False
+    overlap = len(in_bg & out_bg) / len(in_bg)
+    return overlap >= 0.65
+
+
+@dataclass(frozen=True)
+class RouteEvent:
+    kind: str       # "ignore" | "echo" | "stop" | "wake_ack" | "turn"
+    text: str = ""
+    woken: bool = False
+
+
+class WakeSession:
+    """State machine managing WAKE (SLEEP/ACTIVE), DIRECT, and OFF listen modes."""
+
+    def __init__(self, mode: str = "wake", active_window_s: float = 15.0):
+        self.mode = mode if mode in LISTEN_MODES else "wake"
+        self.active_window_s = float(active_window_s)
+        self.active_until = 0.0
+
+    def cycle_mode(self) -> str:
+        idx = LISTEN_MODES.index(self.mode)
+        self.mode = LISTEN_MODES[(idx + 1) % len(LISTEN_MODES)]
+        if self.mode != "wake":
+            self.active_until = 0.0
+        return self.mode
+
+    def set_mode(self, mode: str) -> str:
+        if mode not in LISTEN_MODES:
+            raise ValueError(f"unknown listen mode: {mode}")
+        self.mode = mode
+        if mode != "wake":
+            self.active_until = 0.0
+        return self.mode
+
+    def state(self, now: float | None = None) -> str:
+        if self.mode == "off":
+            return OFF
+        if self.mode == "direct":
+            return ACTIVE
+        now = time.monotonic() if now is None else now
+        return ACTIVE if now < self.active_until else SLEEP
+
+    def remaining(self, now: float | None = None) -> float:
+        now = time.monotonic() if now is None else now
+        if self.mode != "wake" or now >= self.active_until:
+            return 0.0
+        return self.active_until - now
+
+    def activate(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self.mode == "wake":
+            self.active_until = now + self.active_window_s
+
+    def sleep(self) -> None:
+        self.active_until = 0.0
+
+    def route_text(
+        self,
+        text: str,
+        now: float | None = None,
+        *,
+        manual: bool = False,
+        last_spoken: str = "",
+        speaking: bool = False,
+        since_end: float = 999.0,
+        busy: bool = False,
+    ) -> RouteEvent:
+        """Route a decoded transcript according to current listen mode and state."""
+        now = time.monotonic() if now is None else now
+        raw = (text or "").strip()
+        if not raw:
+            return RouteEvent("ignore")
+
+        # Manual push-to-talk (V) or synthetic demo bypasses wake gating.
+        if not manual and is_echo(raw, last_spoken, speaking=speaking, since_end=since_end):
+            return RouteEvent("echo", raw)
+
+        if is_emergency_stop(raw):
+            if self.mode == "wake":
+                self.activate(now)
+            return RouteEvent("stop", raw, woken=True)
+
+        # Re-check emergency stop after stripping leading/trailing wake words (e.g. "停，小星").
+        woken_pre, rest_pre = parse_wake(raw)
+        if woken_pre and rest_pre and is_emergency_stop(rest_pre):
+            if self.mode == "wake":
+                self.activate(now)
+            return RouteEvent("stop", rest_pre, woken=True)
+
+        if manual or self.mode == "direct":
+            woken, rest = woken_pre, rest_pre
+            if woken and not rest:
+                self.activate(now)
+                return RouteEvent("wake_ack", "", woken=True)
+            return RouteEvent("turn", rest if woken else raw, woken=woken)
+
+        if self.mode == "off":
+            return RouteEvent("ignore")
+
+        # WAKE mode: check wake word first (always works for barge-in too).
+        woken, rest = woken_pre, rest_pre
+        if woken:
+            self.activate(now)
+            if not rest:
+                return RouteEvent("wake_ack", "", woken=True)
+            return RouteEvent("turn", rest, woken=True)
+
+        # Ignore unaddressed background noise while speaking if not woken.
+        if speaking:
+            return RouteEvent("ignore")
+
+        # Active continuous conversation window (don't expire while busy thinking/moving).
+        if busy or now < self.active_until:
+            self.activate(now)
+            return RouteEvent("turn", raw, woken=False)
+
+        return RouteEvent("ignore")

@@ -98,15 +98,25 @@ def _disp(dh):
 def node_guard(dh, st):
     """自报家门 + 教养检测 + 问句解析。问句路由全流程只此一次。"""
     st["t"] = time.time()
-    st["ack"] = llm_bridge.register_owner_if_intro(dh, st["text"])
+    emb = st.get("embodied")
+    is_ctrl = False
+    if emb and emb.get("is_control"):
+        is_ctrl = bool(emb["is_control"](st["text"]))
+    st["is_control"] = is_ctrl
+    # 具身模式下避免把「我叫小明左转」误当成纯自报家门，提前拦住
+    if is_ctrl and emb and emb.get("allow_ack_on_control") is not True:
+        st["ack"] = None
+    else:
+        st["ack"] = llm_bridge.register_owner_if_intro(dh, st["text"])
     st["nurture"] = (dh.growth.detect_nurture(st["text"])
-                     if getattr(dh, "growth", None) else None)
+                     if getattr(dh, "growth", None) and not is_ctrl else None)
     st["parsed"] = dh.qrouter.route(st["text"])
     # 会走 LLM 的话先听成中性——情绪改由 LLM 按性格的评价驱动；
     # 词典只在离线/快路径兜底，避免同一件事计两次
     st["will_llm"] = (st.get("llm_chat") is not None
                       and not (st["parsed"] is not None
-                               and looks_like_question(st["text"])))
+                               and looks_like_question(st["text"])
+                               and not is_ctrl))
     return {}
 
 
@@ -137,6 +147,12 @@ def node_recall(dh, st):
 def node_plan(dh, st):
     """先决定走哪条腿，等情绪更新后再组装生成提示词。"""
     st["route"], st["route_why"] = policy.decide(dh, st)   # try_fast/disp 已落回 st
+    if st.get("is_control"):
+        # 机器人控制指令不被 defer 敷衍吞掉，也不会误进纯事实点查
+        st["try_fast"] = False
+        if st.get("llm_chat") is not None and st["route"] in ("defer", "fast"):
+            st["route"], st["route_why"] = "llm", "具身控制指令：进入动作规划"
+        return {}
     if st.get("nurture") and st["route"] != "ack":
         # 教养指令优先于普通对话（仅次于自报家门）：直接应答，性格移动
         # 走证据层在下次巩固生效——渐变，不是开关
@@ -153,6 +169,9 @@ def node_compose(dh, st):
     也没检索到任何东西时，不调 LLM 硬凑。人发困或烦的时候就是这么应的。
     """
     route = st.get("route", "offline")
+    emb = st.get("embodied")
+    is_ctrl = bool(st.get("is_control"))
+    st["actions"] = []
     if route == "ack":
         st["reply"], st["flags"], st["sources"] = st["ack"], [], []
         st["used_memory"], st["stale"], st["cited"] = True, False, []
@@ -175,7 +194,8 @@ def node_compose(dh, st):
     # fast 与 offline 共用点查腿：route=="fast" 先点查；offline 且句形像
     # 事实问句（try_fast）也先点查——离线模式下记忆问答照常工作
     if st.get("try_fast"):
-        ans, phr, diag = dh.ask(st["text"], record=False)
+        with dh.store.lock:
+            ans, phr, diag = dh.ask(st["text"], record=False)
         if not ans.abstain:
             srcs = [s for s in (ans.sources or []) if s not in ("用户", "我")]
             st["reply"] = phr
@@ -188,8 +208,9 @@ def node_compose(dh, st):
             return {}
         # 点不中就掉进 LLM——这是原来写成 elif 会漏掉的路径
         if st.get("llm_chat") is None:
-            st["reply"], meta = llm_bridge.offline_reply(dh, st["text"],
-                                                         record=False)
+            with dh.store.lock:
+                st["reply"], meta = llm_bridge.offline_reply(dh, st["text"],
+                                                             record=False)
             st["flags"], st["sources"], st["cited"] = [], [], []
             st["used_memory"], st["stale"] = meta["used_memory"], False
             st["leg"] = "fast_fallback_offline"
@@ -199,31 +220,35 @@ def node_compose(dh, st):
     # 落库），点查命中就直接答——省掉整趟 RAG，措辞走来源分级。
     # 开放问句（无主体，如「你觉得生活有什么意义」）不问老师——解析必然
     # 失败，白烧一次调用（回归实测抓过）。
-    if (st.get("llm_chat") is not None and st.get("parsed") is None
-            and looks_like_question(st["text"])
-            and ("我" in st["text"] or dh.ex.find_entities(st["text"]))):
-        parsed2, ans2 = llm_bridge.llm_route_question(dh, st["llm_chat"],
-                                                      st["text"])
-        if parsed2 is not None:
-            st["learn_hint"] = (parsed2["predicate"], st["text"])
-            if not ans2.abstain:
-                disp = st.get("disp") or _disp(dh)
-                srcs = [s for s in (ans2.sources or []) if s not in ("用户", "我")]
-                st["reply"] = ans2.phrase(directness=disp.directness)
-                st["flags"], st["sources"] = [], srcs
-                st["stale"] = bool(ans2.stale)
-                st["cited"] = list(ans2.fact_ids or [])
-                st["used_memory"] = True
-                st["leg"] = "llm_parse_hit"
-                return {}
-        # 没答上/没解析出：线索照学（finish 落库），落回完整 LLM
+    if (not is_ctrl and st.get("llm_chat") is not None and st.get("parsed") is None
+            and looks_like_question(st["text"])):
+        with dh.store.lock:
+            has_subject = ("我" in st["text"] or dh.ex.find_entities(st["text"]))
+        if has_subject:
+            parsed2, ans2 = llm_bridge.llm_route_question(dh, st["llm_chat"],
+                                                          st["text"])
+            if parsed2 is not None:
+                st["learn_hint"] = (parsed2["predicate"], st["text"])
+                if not ans2.abstain:
+                    disp = st.get("disp") or _disp(dh)
+                    srcs = [s for s in (ans2.sources or []) if s not in ("用户", "我")]
+                    st["reply"] = ans2.phrase(directness=disp.directness)
+                    st["flags"], st["sources"] = [], srcs
+                    st["stale"] = bool(ans2.stale)
+                    st["cited"] = list(ans2.fact_ids or [])
+                    st["used_memory"] = True
+                    st["leg"] = "llm_parse_hit"
+                    return {}
+            # 没答上/没解析出：线索照学（finish 落库），落回完整 LLM
     if st.get("llm_chat") is not None:
         st["generate"] = True
-        if not st.get("valence_sourced"):
+        skip_remote = bool(emb and emb.get("skip_remote_appraisal"))
+        if not st.get("valence_sourced") and not skip_remote:
             st["apr"] = llm_bridge.assess_event(
                 dh, st["llm_chat"], st["text"], st.get("vision_desc"))
         return {}
-    st["reply"], meta = llm_bridge.offline_reply(dh, st["text"], record=False)
+    with dh.store.lock:
+        st["reply"], meta = llm_bridge.offline_reply(dh, st["text"], record=False)
     st["flags"], st["sources"], st["cited"] = [], [], []
     st["used_memory"], st["stale"] = meta["used_memory"], False
     st["leg"] = "offline"
@@ -240,17 +265,36 @@ def node_affect(dh, st):
     if st.get("generate"):
         dh.save_affect()
         dh.store.commit()
-        prompt = llm_bridge.build_system_prompt(dh, st["text"], ctx=st["ctx"],
-                                                parsed=st["parsed"])
-        if st.get("vision_desc"):
-            prompt += "\n\n【你眼睛此刻看到的画面】" + st["vision_desc"]
-        st["prompt"] = prompt
+        emb = st.get("embodied")
+        if emb and emb.get("build_prompt"):
+            st["prompt"] = emb["build_prompt"](dh, st)
+        else:
+            prompt = llm_bridge.build_system_prompt(dh, st["text"], ctx=st["ctx"],
+                                                    parsed=st["parsed"])
+            if st.get("vision_desc"):
+                prompt += "\n\n【你眼睛此刻看到的画面】" + st["vision_desc"]
+            st["prompt"] = prompt
     return {}
 
 
 def node_generate(dh, st):
     """只生成正文，兼容旧模型附带的标签但不再次计入。"""
     if st.get("generate"):
+        emb = st.get("embodied")
+        if emb and emb.get("generate"):
+            try:
+                reply, actions = emb["generate"](dh, st)
+                st["reply"] = reply
+                st["actions"] = list(actions or [])
+            except Exception as exc:   # noqa: BLE001  具身失败不吞掉，交给上层安全停车
+                st["llm_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:180])
+                st["reply"] = ""
+                st["actions"] = []
+            st["flags"], st["sources"], st["cited"] = [], [], []
+            st["used_memory"], st["stale"] = True, False
+            st["leg"] = ("llm_error" if st.get("llm_error")
+                         else "fast_fallback_llm" if st["route"] == "fast" else "llm")
+            return {}
         try:
             raw = (st["llm_chat"](st["prompt"], st["text"]) or "").strip()
         except Exception as exc:       # noqa: BLE001  网络抖动不能杀生成线程：
@@ -267,6 +311,11 @@ def node_generate(dh, st):
 
 def node_finish(dh, st):
     """自己的话也记 + 边界提交。空回复用离线兜底接住（LLM 偶发空串）。"""
+    emb = st.get("embodied")
+    if emb and st.get("llm_error"):
+        # 机器人模式下失败即停止，不静默回退离线话术也不把空回复记成小星发言
+        dh.store.commit()
+        return {}
     if not st["reply"]:
         st["reply"], meta = llm_bridge.offline_reply(dh, st["text"],
                                                      record=False)

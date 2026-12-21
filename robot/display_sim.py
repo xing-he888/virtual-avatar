@@ -35,9 +35,12 @@ def show(m,drive,command,voice_mode=False,spoken_demo=False):
         if k==glfw.KEY_ESCAPE:
             glfw.set_window_should_close(win,True)
         if voice and k==glfw.KEY_H and event==glfw.PRESS:
-            enable=not voice.handsfree
-            voice.cancel()
-            voice.handsfree=enable
+            new_mode=voice.cycle_mode()
+            mode,held='stop',None
+            print('Listen mode:',new_mode,flush=True)
+            return
+        if voice and k==glfw.KEY_SPACE and event==glfw.PRESS:
+            voice.emergency_stop()
             mode,held='stop',None
             return
         if voice and k in (glfw.KEY_V,glfw.KEY_T):
@@ -103,8 +106,9 @@ def show(m,drive,command,voice_mode=False,spoken_demo=False):
             mj.mjr_overlay(mj.mjtFont.mjFONT_NORMAL,mj.mjtGridPos.mjGRID_BOTTOMLEFT,view,
                 "WASD / Arrows   Drive     Space   Stop     R   Reset     P   Demo     Esc   Exit",None,ctx)
             if voice:
+                lm=voice.listen_mode().upper()
                 mj.mjr_overlay(mj.mjtFont.mjFONT_NORMAL,mj.mjtGridPos.mjGRID_TOPRIGHT,view,
-                    ('H: HANDS-FREE ON' if voice.handsfree else 'H: Hands-free OFF')+'  |  V: Talk  |  T: Test\n'+voice.status,None,ctx)
+                    f'H: {lm}  |  V: Talk  |  T: Test  |  Space: Stop\n{voice.status}',None,ctx)
             glfw.swap_buffers(win)
             if mode=="demo" and int(d.time) not in reported:
                 reported.add(int(d.time))

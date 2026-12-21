@@ -241,7 +241,7 @@ class Voice:
         self._startup_greet_pending = initial_mode != "off"
         self._proactive_future = None
         self._proactive_epoch = 0
-        self._use_cosyvoice = os.environ.get("WALLE_TTS", "say").lower() == "cosyvoice"
+        self._use_cosyvoice = os.environ.get("WALLE_TTS", "cosyvoice").lower() == "cosyvoice"
         self._cosy_tts = None
         self._cosy_lock = threading.Lock()
         self._tts_play_lock = threading.Lock()
@@ -323,7 +323,8 @@ class Voice:
             self._last_prosody = dict(prosody)
         wpm = compute_say_rate(prosody)
         tone = (prosody or {}).get("tone", "neutral")
-        print(f"小星 [{tone}|{wpm}wpm] {clean}", flush=True)
+        backend = "CosyVoice3" if getattr(self, "_use_cosyvoice", False) else f"Tingting {wpm}wpm"
+        print(f"小星 [{tone}|{backend}] {clean}", flush=True)
 
         if getattr(self, "_use_cosyvoice", False):
             token = self._tts_token
@@ -348,20 +349,17 @@ class Voice:
                     if not model_ready():
                         raise RuntimeError("CosyVoice model missing")
                     self._cosy_tts = TTS()
-                tts = self._cosy_tts
-            if token != self._tts_token:
-                return
-            if epoch is not None and self._conv() is not None and epoch != self._epoch_now():
-                return
-            # Separate synthesis from playback so stop() during _synth() cannot be undone.
-            audio = tts._synth(
-                text,
-                prosody.get("rate", 1.0),
-                prosody.get("pitch", 1.0),
-                prosody.get("energy", 1.0),
-                prosody.get("tone", "neutral"),
-            )
-            sr = tts.model.sample_rate
+                # 同一模型串行合成，等待期间已被打断的回复直接跳过。
+                if token != self._tts_token:
+                    return
+                if epoch is not None and self._conv() is not None and epoch != self._epoch_now():
+                    return
+                audio, sr = self._cosy_tts.render(
+                    text, rate=prosody.get("rate", 1.0),
+                    pitch=prosody.get("pitch", 1.0),
+                    energy=prosody.get("energy", 1.0),
+                    tone=prosody.get("tone", "neutral"),
+                )
             padding = np.zeros(int(sr * 0.3), dtype="float32")
             audio = np.concatenate([audio, padding])
 
@@ -383,10 +381,6 @@ class Voice:
                 return
             while True:
                 if token != self._tts_token:
-                    try:
-                        self.sd.stop()
-                    except Exception:  # noqa: BLE001
-                        pass
                     return
                 if epoch is not None and self._conv() is not None and epoch != self._epoch_now():
                     try:

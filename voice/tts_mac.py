@@ -183,33 +183,24 @@ def _guard_mps_float64(auto):
     hift.inference = types.MethodType(inference, hift)
 
 
-def _register_tone_slots(auto):
-    """把参考音频编码一次，派生每个语气一个音色槽。
-
-    instruct2 的指令是在 prompt_text（进 LLM 侧）生效的，flow 侧要的
-    「音色 + 参考语音 token」对九种语气完全一样——所以只编码一次，
-    再把 prompt_text 换成各语气的指令 token 复制出九份。
-
-    这样切语气零编码成本：实测每次合成不再有 wav 编码那约 2 秒；
-    九槽注册总耗时 0.1 秒级（一次 frontend_zero_shot）。
-    """
+def _register_default_voice(auto):
+    """缓存参考录音，切换音色时从缓存建立各语气的输入。"""
     fe = auto.frontend
-    need = [tone_mod.spk_id(n) for n in tone_mod.TONE_LIB]
-    if all(sid in fe.spk2info for sid in need):
-        return
-
     if "default" not in fe.spk2info:
         auto.add_zero_shot_spk(PROMPT_TEXT, PROMPT_WAV, "default")
 
-    proto = dict(fe.spk2info["default"])
+
+def _set_tone_slots(fe, source, transcript=None):
+    proto = dict(fe.spk2info[source])
     proto.pop("text", None)
     proto.pop("text_len", None)
     for name in tone_mod.TONE_LIB:
         sid = tone_mod.spk_id(name)
-        if sid in fe.spk2info:
-            continue
         info = dict(proto)
         body = tone_mod.instruct(name) or "You are a helpful assistant. <|endofprompt|>"
+        if transcript and name != "neutral":
+            # zero-shot 的语音 token 必须与指令后的参考文字对应。
+            body += transcript.split("<|endofprompt|>")[-1]
         tok, tok_len = fe._extract_text_token(body)
         info["prompt_text"], info["prompt_text_len"] = tok, tok_len
         fe.spk2info[sid] = info
@@ -243,34 +234,10 @@ class TTS:
         # 预注册音色槽：参考音频编码一次，之后每次合成直接复用（省约 2 秒/次）。
         # 每个语气一个槽——instruct2 的指令只在 prompt_text（LLM 侧）起作用，
         # 音色/flow 那半边完全相同，所以九个槽共用同一份参考音频编码。
-        _register_tone_slots(self.model)
+        _register_default_voice(self.model)
         self._timbre = "default"   # default=自带参考音色 | custom=用户克隆音色
 
-        # 用户替换的默认参考音（data/voice_default.wav 或环境变量）本质上是
-        # 「克隆音色」，必须享受克隆待遇的全部三件：全语气 zero_shot 直出
-        # （instruct2 指令会把克隆音色带偏→音色不对）、跳过音高移调（相位
-        # 声码器小幅移调→电音）、语速归一（参考的节奏会被克隆）。
-        # 教训（2026-11-15 实测）：这三件当初只挂在 use_reference（运行时
-        # 克隆通道）上——参考音挪进默认槽后 _timbre 停在 "default"，试听
-        # （neutral 直出）仍像，聊天（情绪语气+移调）变电音+音色漂移，
-        # 三个修复被静默旁路了整整一天。
-        if _PROMPT_IS_USER:
-            self.model.add_zero_shot_spk(PROMPT_TEXT, PROMPT_WAV, "custom")
-            self._timbre = "custom"
-            try:
-                import soundfile as _sf
-                info = _sf.info(PROMPT_WAV)
-                # 文字稿汉字数（_PROMPT_HEADER 是英文不吃统计）÷ 参考音时长
-                chars = len([c for c in PROMPT_TEXT if "\u4e00" <= c <= "\u9fff"])
-                ref_rate = chars / max(info.duration, 0.5)
-                self._custom_speed = float(
-                    min(1.35, max(1.0, 5.5 / max(ref_rate, 0.5))))
-                self._default_speed = self._custom_speed   # 默认参考的语速系数（use_default 归还用）
-            except Exception:                # noqa: BLE001
-                self._custom_speed = 1.0
-            print("      [默认音色=用户参考（%d 字，语速补偿 ×%.2f）→ 按克隆待遇]"
-                  % (len([c for c in PROMPT_TEXT if "\u4e00" <= c <= "\u9fff"]),
-                     self._custom_speed))
+        self.use_default()
 
         # 预热：MPS 首次推理有惰性初始化——实测加载后头一两次「注册新音色 +
         # 合成」会产出空音频甚至内核报错，先烧一遍合成把管线焐热，之后
@@ -288,7 +255,7 @@ class TTS:
     # ------------------------------------------------ 用户克隆音色（零样本）
     # CosyVoice3 的 zero-shot 克隆：给一段 5~15s 参考音频 + 它的逐字文字稿，
     # add_zero_shot_spk 把音色编码成 custom 槽。热切换——不重载模型，
-    # 下一次合成即用新音色。克隆音色的所有语气都走这一个槽（见 _inference）。
+    # 下一次合成即用新音色。切换时同步刷新情绪槽。
     def use_reference(self, prompt_text, wav_path):
         """注册用户参考音色并启用。失败抛异常由调用方兜底（保持原音色）。
         每次调用都强制重编——换参考=换音色，槽已存在时跳过会让第二次
@@ -296,36 +263,19 @@ class TTS:
         fe = self.model.frontend
         self.model.add_zero_shot_spk(prompt_text, wav_path, "custom")
         self._timbre = "custom"
-        # 语速归一：zero-shot 会连参考音的说话节奏一起克隆——参考朗读者偏慢
-        # （如 Common Voice 的百科朗读腔 ~4.8 字/秒），合成就会整体偏慢。
-        # 这里按「参考音实际语速 → 自然对话语速 5.5 字/秒」自动补偿，
-        # 对任何参考音自适应（快的参考补偿 <1，慢的 >1），钳在 1.0~1.35。
-        try:
-            import soundfile as _sf
-            info = _sf.info(wav_path)
-            chars = len([c for c in prompt_text if '\u4e00' <= c <= '\u9fff'])
-            ref_rate = chars / max(info.duration, 0.5)
-            self._custom_speed = float(min(1.35, max(1.0, 5.5 / max(ref_rate, 0.5))))
-        except Exception:                    # noqa: BLE001
-            self._custom_speed = 1.0
+        _set_tone_slots(fe, "custom", prompt_text)
         # 注册后立即预热一次新音色：把可能的首合成空生成在这里消耗掉
         try:
             self._synth("好。", tone="neutral")
         except Exception as exc:             # noqa: BLE001
             print(f"      [新音色预热失败（下次合成重试）: {exc}]")
-        print("      [音色已切换：用户克隆（参考文字稿 %d 字，语速补偿 ×%.2f）]"
-              % (len(prompt_text), self._custom_speed))
 
     def use_default(self):
-        """切回默认音色。默认参考音是用户替换的（data/voice_default.wav）时，
-        它本身就是克隆待遇（教训见 __init__）——这里的「默认」只是放弃
-        运行时上传的那条，回到默认参考的克隆通道，不是降级到出厂三件套。"""
+        fe = self.model.frontend
+        _set_tone_slots(fe, "default", PROMPT_TEXT if _PROMPT_IS_USER else None)
         if _PROMPT_IS_USER:
-            self._timbre = "custom"
-            if getattr(self, "_default_speed", None):
-                self._custom_speed = self._default_speed   # 归还默认参考的语速系数
-        else:
-            self._timbre = "default"
+            fe.spk2info["custom"] = dict(fe.spk2info["default"])
+        self._timbre = "custom" if _PROMPT_IS_USER else "default"
 
     def speak(self, text, out_path="output.wav", rate=1.0, pitch=1.0, energy=1.0,
               tone="neutral"):
@@ -352,7 +302,7 @@ class TTS:
         if self._timbre == "custom":
             # 克隆音色跳过音高移位：librosa 相位声码器在小幅移调（~1 半音）
             # 时有金属感/电音伪影（用户实测），音色纯净优先——情绪的音高
-            # 表现牺牲，rate/energy 保留
+            # 由模型控制，保留能量调节
             pitch = 1.0
         chunks = []
         for piece in self._inference(text, name, rate):
@@ -365,26 +315,12 @@ class TTS:
                              pitch=pitch, energy=energy)
 
     def _inference(self, text, tone_name, speed):
-        """按 tone 选推理通道。
-
-        实验（2026-11-15 用户报「音色真实了但完全没感情」）：克隆音色的
-        情绪通道重开 instruct2——语气槽本来就是拿当前参考音（A）注册的，
-        当年毙它是因为音色带偏，但那时参考还不是 A、移调也没禁；现在
-        单独变量重测，音色保真与情感表现让用户耳朵裁决：
-        - neutral：zero_shot 直出（基准声，不变）
-        - 其余语气：instruct2 + 语气槽（指令真正改 F0/语速/停顿）
-        - 音高移调保持禁用（电音源头，不回来）
-        若试听裁决「不像 A」→ 撤销本改动回到全直出。"""
+        """平常用原始参考，其余语气使用同一音色的指令槽。"""
+        # 克隆语气由模型表达，避免对梅尔频谱二次插值。
         if self._timbre == "custom":
-            if tone_name != "neutral":
-                return self.model.inference_instruct2(
-                    text, "", PROMPT_WAV,
-                    zero_shot_spk_id=tone_mod.spk_id(tone_name),
-                    stream=False,
-                    speed=min(1.8, speed * getattr(self, "_custom_speed", 1.0)))
+            slot = "custom" if tone_name == "neutral" else tone_mod.spk_id(tone_name)
             return self.model.inference_zero_shot(
-                text, "", "", zero_shot_spk_id="custom",
-                stream=False, speed=min(1.8, speed * getattr(self, "_custom_speed", 1.0)))
+                text, "", "", zero_shot_spk_id=slot, stream=False, speed=1.0)
         if tone_name == "neutral":
             return self.model.inference_zero_shot(
                 text, "", "", zero_shot_spk_id="default",

@@ -28,12 +28,15 @@ for p in (str(ROBOT_DIR), str(REPO_ROOT)):
 
 import sim as walle_sim  # noqa: E402
 
+from campus_physics import ORIGIN, add_campus, blocked, reset_pose, to_map
+
 SPAWNS: dict[str, tuple[float, float, float]] = {
-    "south": (310.0, 412.0, 0.0),
+    "south": (*ORIGIN, 0.0),
     "xz": (324.0, 362.0, 0.0),
     "lib": (307.0, 222.0, 0.0),
 }
 
+KEYBOARD_SPEED = 1.5
 DRIVE_MODES = {"forward", "back", "left", "right", "stop"}
 
 
@@ -144,8 +147,9 @@ def start_server(shared: CampusVoiceState, start_port: int = PORT) -> tuple[Reus
 
 
 def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
-    m = walle_sim.model()
+    m = walle_sim.model(environment=add_campus)
     d = mj.MjData(m)
+    bumper = m.geom("bumper").id
     mj.mj_forward(m, d)
 
     voice = None
@@ -163,6 +167,7 @@ def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
     acc = 0.0
     mode = "stop"
     action = "stop"
+    manual = False
     tick_dt = 1.0 / 30.0
 
     try:
@@ -175,6 +180,7 @@ def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
                     if target in DRIVE_MODES:
                         if voice and target != "stop":
                             voice.cancel()
+                        manual = target != "stop"
                         mode = target
                 elif kind == "stop":
                     if voice:
@@ -183,16 +189,15 @@ def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
                 elif kind == "reset":
                     if voice:
                         voice.cancel()
-                    mj.mj_resetData(m, d)
-                    mj.mj_forward(m, d)
+                    reset_pose(m, d, *SPAWNS[shared.spawn_name])
+                    shared.last_pose = SPAWNS[shared.spawn_name][:2]
                     mode = "stop"
                 elif kind == "teleport":
                     name = str(cmd.get("target", "south"))
                     if name in SPAWNS:
                         if voice:
                             voice.cancel()
-                        mj.mj_resetData(m, d)
-                        mj.mj_forward(m, d)
+                        reset_pose(m, d, *SPAWNS[name])
                         shared.spawn_name = name
                         shared.spawn_x, shared.spawn_z, shared.spawn_yaw = SPAWNS[name]
                         shared.last_pose = (shared.spawn_x, shared.spawn_z)
@@ -218,6 +223,7 @@ def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
             if voice:
                 received = voice.poll()
                 if received:
+                    manual = False
                     mode = received
                     print(
                         "Simulation",
@@ -235,20 +241,26 @@ def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
             acc += frame_dt
             while acc >= m.opt.timestep:
                 if voice and voice.motion:
+                    manual = False
                     next_mode = voice.advance(d)
                     if mode != next_mode:
                         print("Voice drive", next_mode, d.qpos[:2].round(3), round(float(d.qpos[6]), 3), flush=True)
                     mode = next_mode
                 action = walle_sim.drive(d, mode)
+                if manual and mode != "stop":
+                    d.ctrl[:2] *= KEYBOARD_SPEED
                 mj.mj_step(m, d)
+                if voice and voice.motion and blocked(d, bumper, mode):
+                    voice.emergency_stop()
+                    voice.status = "碰到障碍，已停止"
+                    mode = "stop"
                 acc -= m.opt.timestep
 
             # 映射 MuJoCo 坐标 -> 校园 Three.js 坐标（本地 -Z 朝北，+yaw 左转）
             mx = float(d.qpos[0])
             my = float(d.qpos[1])
             myaw = 2.0 * math.atan2(float(d.qpos[6]), float(d.qpos[3]))
-            cx = shared.spawn_x - mx
-            cz = shared.spawn_z + my
+            cx, cz = to_map(mx, my)
             cyaw = myaw
             prev_x, prev_z = shared.last_pose
             speed = math.hypot(cx - prev_x, cz - prev_z) / max(frame_dt, 1e-3)

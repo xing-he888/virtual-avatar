@@ -9,7 +9,7 @@ from keys import command
 ROOT = Path(__file__).resolve().parent
 add = ET.SubElement
 
-def model():
+def model(*, environment=None):
     xml = ET.parse(ROOT/'wall_e.xml').getroot()
     for tex in xml.findall('asset/texture[@file]'):
         tex.set('file', str(ROOT/tex.get('file')))
@@ -43,6 +43,8 @@ def model():
         add(body,'geom',type='sphere',size='.025',pos=f'0 {sign*.158} .026',
             priority='1',friction='.015 .001 .001',**invisible)
     add(actuators,'position',joint='pan',kp='6')
+    if environment is not None:
+        environment(world, body)
     return mj.MjModel.from_xml_string(ET.tostring(xml,encoding='unicode'))
 
 speeds={'forward':(5,5),'back':(-5,-5),'left':(-3,3),'right':(3,-3),'stop':(0,0)}

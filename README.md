@@ -45,7 +45,22 @@ python -m pip install openai-whisper
 python robot/sim.py --voice
 ```
 
+## 平原湖校区漫游 · campus-voice 分支
+
+校园网页加载由 [Blender 原模型](robot/WALL-E.blend) 导出的瓦力，MuJoCo 负责移动和碰撞。可在南门广场、行政楼前和图书馆前切换起点。安装上面的仿真依赖后，任选一种方式启动。
+
+```bash
+python robot/campus_voice.py --no-voice  # 键盘驾驶，不使用麦克风
+python robot/campus_voice.py             # 需要先完成本地语音配置
+```
+
+浏览器会自动打开校园。使用 WASD 或方向键驾驶，空格急停，R 回到当前起点。键盘速度提高了 50%，语音控制速度保持原值。按 H 切换监听模式，终端按 Ctrl+C 关闭服务。
+
+[校园操作和模型导出说明](robot/README.md#校园物理仿真) · [进度与限制](GUIDE.md#校园仿真进度)
+
 ## 最近更新 · 2026 年 12 月 21 日
+
+校园已接入建筑、树干、路灯和边界碰撞。当前物理地面为平面，尚不支持按地点名称自主导航。
 
 瓦力默认用本地 **CosyVoice3** 合成语音。平常语气保持原样，其他语气也保留参考录音和文字稿。首次加载较慢，模型不可用时自动切回 macOS 婷婷。想直接使用系统语音，可运行 `WALLE_TTS=say python robot/sim.py --voice`。
 

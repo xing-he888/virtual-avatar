@@ -29,3 +29,30 @@ sim.py 在内存中为静态 XML 加入自由底盘、两只隐藏差速驱动�
 模型决定是否运动，程序仅校验动作类型、数值和长度。最多四步，前后每步最多 2 米、左右转每步最多 360 度。无摄像头或路径规划。识别和模型可能判断错误，仅限仿真。网络失败或输出非法 JSON 时明确停下，不回退到固定口令。
 
 本地测试：在项目根目录运行 `.venv/bin/python -m unittest discover -s robot`。`check_voice.py` 另需网络、配置的模型和 macOS Tingting，不使用麦克风。
+
+## 校园物理仿真
+
+从仓库根目录运行 `.venv/bin/python robot/campus_voice.py --no-voice`，或使用
+`.venv/bin/python robot/campus_voice.py` 开启语音。网页显示 MuJoCo 联动后，
+选择行政楼前，按住 W 直行约 20 秒可撞到旗杆底座，按 S 后退。A、D 转向，空格急停，R 回到当前出生点。
+WASD 和方向键速度为原来的 1.5 倍，语音速度不变。手动驾驶、复位或切换起点后若显示 OFF，按 H 切回 DIRECT。
+仅体验网页预设路线巡逻时运行 `.venv/bin/python robot/campus_demo.py`。请通过本地服务访问，直接打开 HTML 可能因浏览器限制而无法加载 GLB。关闭页面后，在终端按 Ctrl+C 停止服务。
+
+物理场景采用平地和简化碰撞体。建筑、围墙、绿化岛使用地图 SOLIDS 的矩形范围，
+树干、路灯和旗杆底座使用圆柱，礼堂使用椭球。车身额外配置与网页显示比例匹配的
+碰撞盒。网页台阶及坡面高度仍为视觉效果，草地与道路使用相同的地面摩擦。
+调整地图布局后，运行以下命令重新生成碰撞数据并验证。运行仿真本身无需 Chromium。
+
+```sh
+.venv/bin/python robot/export_campus.py "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+.venv/bin/python -m unittest discover -s robot
+```
+
+网页直接加载随仓库提供的 `robot/campus/walle.glb`，日常运行无需 Blender。
+更新原始模型后，可在仓库根目录用 Blender 5.3 重新导出。导出脚本依赖原文件的部件名称和轮毂位置。
+
+```sh
+blender -b --factory-startup --disable-autoexec robot/WALL-E.blend -P robot/export_robot.py
+```
+
+本地 GLTFLoader 来自 Three.js r128，见[许可证](campus/THREE-LICENSE.txt)。

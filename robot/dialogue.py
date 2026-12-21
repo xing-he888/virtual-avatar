@@ -71,6 +71,7 @@ class Conversation:
         enable_late_extract: bool = True,
         start_background: bool = False,
         owns_store: bool = False,
+        state_provider=None,
     ):
         self.mind = mind
         self.llm = LLMClient(Path(settings_path) if settings_path else DEFAULT_SETTINGS_PATH)
@@ -78,6 +79,7 @@ class Conversation:
         self.remote_appraisal = bool(remote_appraisal)
         self.enable_late_extract = bool(enable_late_extract)
         self._owns_store = bool(owns_store)
+        self.state_provider = state_provider
 
         self._epoch = 0
         self._epoch_lock = threading.Lock()
@@ -333,6 +335,16 @@ class Conversation:
                 parts.extend(self.turns)
             if st.get("vision_desc"):
                 parts.append("【当前视野】" + str(st["vision_desc"]))
+            if callable(self.state_provider):
+                try:
+                    snap = self.state_provider()
+                    if snap:
+                        parts.append(
+                            "【机器人实时状态 robot_state】"
+                            + json.dumps(snap, ensure_ascii=False)
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
             wn = self._wander_note()
             if wn:
                 parts.append(wn)

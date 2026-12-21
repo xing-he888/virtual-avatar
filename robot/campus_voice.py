@@ -59,6 +59,9 @@ class CampusVoiceState:
         self.ptt_active = False
         self.cmd_queue: list[dict[str, Any]] = []
         self.last_pose = (self.x, self.z)
+        self.voice_speed = 1.0
+        self.neck_deg = 0.0
+        self.agent_state = "idle"
 
     def push_cmd(self, payload: dict[str, Any]) -> None:
         with self.lock:
@@ -88,6 +91,9 @@ class CampusVoiceState:
                 "ptt_active": self.ptt_active,
                 "spawn": self.spawn_name,
                 "seq": self.seq,
+                "voice_speed": self.voice_speed,
+                "neck_deg": self.neck_deg,
+                "agent_state": self.agent_state,
             }
 
 
@@ -144,6 +150,24 @@ def start_server(shared: CampusVoiceState, start_port: int = PORT) -> tuple[Reus
         except OSError:
             continue
     raise RuntimeError(f"No free port found in range {start_port}-{start_port + 19}")
+
+
+def apply_voice_events(shared: CampusVoiceState, voice, m, d) -> bool:
+    """Apply robot-scoped non-motion voice controls. Returns True when the robot was teleported."""
+    moved = False
+    for action, value in voice.pop_events():
+        if action == "spawn" and value in SPAWNS:
+            reset_pose(m, d, *SPAWNS[value])
+            shared.spawn_name = value
+            shared.spawn_x, shared.spawn_z, shared.spawn_yaw = SPAWNS[value]
+            shared.last_pose = (shared.spawn_x, shared.spawn_z)
+            moved = True
+        elif action == "reset":
+            reset_pose(m, d, *SPAWNS[shared.spawn_name])
+            shared.last_pose = SPAWNS[shared.spawn_name][:2]
+            moved = True
+        print("Voice control", action, value, flush=True)
+    return moved
 
 
 def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
@@ -246,13 +270,18 @@ def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
                     if mode != next_mode:
                         print("Voice drive", next_mode, d.qpos[:2].round(3), round(float(d.qpos[6]), 3), flush=True)
                     mode = next_mode
+                    if apply_voice_events(shared, voice, m, d):
+                        mode = "stop"
                 action = walle_sim.drive(d, mode)
+                if voice:
+                    d.ctrl[2] = voice.neck_rad()
                 if manual and mode != "stop":
                     d.ctrl[:2] *= KEYBOARD_SPEED
+                elif voice and voice.motion and mode != "stop":
+                    d.ctrl[:2] *= voice.drive_speed()
                 mj.mj_step(m, d)
                 if voice and voice.motion and blocked(d, bumper, mode):
-                    voice.emergency_stop()
-                    voice.status = "碰到障碍，已停止"
+                    voice.report_obstacle(d)
                     mode = "stop"
                 acc -= m.opt.timestep
 
@@ -275,9 +304,13 @@ def run_sim_loop(shared: CampusVoiceState, spoken_demo: bool = False) -> None:
                 shared.action = action
                 shared.seq += 1
                 if voice:
+                    voice.update_pose(cx, cz, math.degrees(cyaw), float(d.time))
                     shared.listen_mode = voice.listen_mode()
                     shared.status = voice.status
                     shared.ptt_active = bool(voice.stream)
+                    shared.voice_speed = round(float(getattr(voice, "speed_scale", 1.0)), 2)
+                    shared.neck_deg = round(float(getattr(voice, "neck_deg", 0.0)), 1)
+                    shared.agent_state = str(getattr(voice, "agent_state", "idle"))
 
             sleep_for = tick_dt - (time.monotonic() - now)
             if sleep_for > 0:

@@ -93,6 +93,8 @@ def show(m,drive,command,voice_mode=False,spoken_demo=False):
                         print('Voice drive',next_mode,d.qpos[:2].round(3),round(d.qpos[6],3),flush=True)
                     mode=next_mode
                 action=drive(d,mode)
+                if voice and voice.motion and mode!='stop' and hasattr(voice,'drive_speed'):
+                    d.ctrl[:2]*=voice.drive_speed()
                 mj.mj_step(m,d)
                 acc-=m.opt.timestep
             cam.lookat[0]=d.qpos[0]

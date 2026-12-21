@@ -5258,7 +5258,8 @@ addEventListener('resize', () => {
     status: '',
     pttActive: false,
     activeDrive: null,
-    pollTimer: null
+    pollTimer: null,
+    neckDeg: 0
   };
 
   function postCmd(payload) {
@@ -5276,7 +5277,8 @@ addEventListener('resize', () => {
     elTitle.textContent = live.voiceEnabled ? '小星 · 瓦力校园语音仿真' : '瓦力校园 · MuJoCo 联动';
     elPatrol.style.display = 'none';
     elSpeed.style.display = 'none';
-    elStatus.textContent = live.status || '已连接 MuJoCo 与小星语音';
+    elStatus.textContent = (live.status || '已连接 MuJoCo 与小星语音')
+      + (live.voiceEnabled && live.voiceSpeed && live.voiceSpeed !== 1 ? ' · 语音速度 ' + live.voiceSpeed + '×' : '');
     elModeBtn.textContent = '模式: ' + String(live.listenMode || 'off').toUpperCase();
     elModeBtn.style.display = live.voiceEnabled ? '' : 'none';
     elPttBtn.style.display = live.voiceEnabled ? '' : 'none';
@@ -5287,7 +5289,7 @@ addEventListener('resize', () => {
       ? (live.action === 'stop' ? String(live.listenMode).toUpperCase() : live.action.toUpperCase())
       : live.action.toUpperCase();
     elTip.textContent = live.voiceEnabled
-      ? '直接说话即可聊天/控制 · H 切监听 · V 说话 · 空格急停 · WASD 手动开'
+      ? '直接说话即可像 Agent 一样控制瓦力（聊天·移动·调速·转头·状态·监听） · H 切监听 · V 说话 · 空格急停'
       : 'WASD / 方向键驱动 MuJoCo 瓦力 · 空格急停 · R 复位';
   }
 
@@ -5307,6 +5309,8 @@ addEventListener('resize', () => {
           live.listenMode = String(data.listen_mode || 'off');
           live.status = String(data.status || '');
           live.pttActive = !!data.ptt_active;
+          live.voiceSpeed = Number(data.voice_speed || 1);
+          live.neckDeg = Number(data.neck_deg || 0);
           if (firstConnect || Math.hypot(state.x-live.targetX, state.z-live.targetZ) > 3) {
             state.mode = 'remote';
             state.x = live.targetX;
@@ -5563,7 +5567,11 @@ addEventListener('resize', () => {
     const t = now * 0.001;
     const moving = Math.abs(actualDist) > 0.002;
     if (neck) {
-      neck.rotation.y = Math.sin(t * 0.9) * 0.22 + turnRate * 0.14;
+      if (live.connected && live.voiceEnabled && Math.abs(live.neckDeg || 0) > 0.5) {
+        neck.rotation.y = THREE.MathUtils.degToRad(live.neckDeg);
+      } else {
+        neck.rotation.y = Math.sin(t * 0.9) * 0.22 + turnRate * 0.14;
+      }
       neck.rotation.x = moving ? Math.sin(t * 4.5) * 0.025 : Math.sin(t * 1.4) * 0.03;
       const swing = moving ? Math.sin(t * 7.5) * 0.09 : Math.sin(t * 1.2) * 0.025;
       arms[0].rotation.x = arms[0].userData.restX + swing;

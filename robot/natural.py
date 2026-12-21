@@ -4,7 +4,7 @@ import math
 import re
 
 MAX_STEPS = 4
-LIMITS = {"forward": 2.0, "back": 2.0, "left": 360.0, "right": 360.0}
+LIMITS = {"forward": math.inf, "back": math.inf, "left": 360.0, "right": 360.0}
 _PAIRS = (
     "０0１1２2３3４4５5６6７7８8９9．."
     "〇零壹一貳二贰二兩两倆两叁三參三肆四伍五陸六柒七捌八玖九拾十佰百仟千"
@@ -134,7 +134,7 @@ def _parse_dist(s: str) -> float | None:
     elif m := re.fullmatch(r"(.+?)(分米|厘米|公分|毫米|千米|公里|公尺|米|步|dm|cm|mm|km|m)", s):
         if (v := _parse_num(m[1])) is not None:
             val = v * _DIST_U[m[2]]
-    return round(val, 6) if val is not None and math.isfinite(val) and 0.0 < val <= 2.0 else None
+    return round(val, 6) if val is not None and math.isfinite(val) and val > 0.0 else None
 
 
 def _parse_angle(s: str) -> float | None:

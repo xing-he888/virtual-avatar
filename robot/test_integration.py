@@ -109,14 +109,14 @@ class DialogueBrainIntegrationTests(unittest.TestCase):
             conv_off.close()
 
     def test_invalid_json_fails_closed_without_offline_fallback(self):
-        conv, _ = make_conv('{"reply":"越界","steps":[["forward",9]]}')
+        conv, _ = make_conv('{"reply":"越界","steps":[["left",400]]}')
         try:
-            res = conv.run_turn("往前走九米")
+            res = conv.run_turn("左转四百度")
             self.assertTrue(res.error)
             self.assertEqual(res.reply, "")
             self.assertEqual(res.steps, ())
             with self.assertRaises(ValueError):
-                conv.respond("往前走九米")
+                conv.respond("左转四百度")
         finally:
             conv.close()
 

@@ -39,17 +39,44 @@ class ValidateTests(unittest.TestCase):
 
     def test_rejects_too_many_steps(self):
         with self.assertRaises(ValueError):
-            validate(plan([["left", 1]] * 5))
+            validate(plan([["left", 1]] * 7))
+
+    def test_accepts_full_control_vocabulary(self):
+        _, steps = validate(plan([
+            ["forward", 10, 2], ["adjust_speed", 0.5], ["pan", -30],
+            ["look_around", 1], ["spawn", "lib"], ["speed", 1.5],
+        ]))
+        self.assertEqual(steps, [
+            ("forward", 10.0, 2.0), ("adjust_speed", 0.5), ("pan", -30.0),
+            ("look_around", 1.0), ("spawn", "lib"), ("speed", 1.5),
+        ])
+        for extra in ([["reset", 0]], [["status", 0]], [["resume", 0]], [["listen", "wake"]]):
+            with self.subTest(extra=extra):
+                validate(plan(extra))
+
+    def test_rejects_bad_controls(self):
+        for steps in ([["forward", 1, 5]], [["forward", 1, 0]], [["pan", 90]],
+                      [["pan", -60]], [["env", "night"]], [["view", "bird"]],
+                      [["labels", 0]], [["rotate", 1]], [["follow", 1]],
+                      [["spawn", "mars"]], [["speed", 9]], [["listen", "loud"]]):
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                validate(plan(steps))
 
     def test_rejects_unknown_action(self):
         with self.assertRaises(ValueError):
             validate(plan([["jump", 1]]))
 
     def test_rejects_out_of_range(self):
-        for steps in ([["forward", 3]], [["forward", 0]], [["left", 0]],
+        for steps in ([["forward", 0]], [["left", 0]],
                       [["left", 361]], [["back", -1]]):
             with self.subTest(steps=steps), self.assertRaises(ValueError):
                 validate(plan(steps))
+
+    def test_accepts_arbitrary_positive_distance(self):
+        for dist in (3, 10, 50.5, 500):
+            with self.subTest(dist=dist):
+                _, steps = validate(plan([["forward", dist]]))
+                self.assertEqual(steps, [("forward", float(dist))])
 
     def test_rejects_bad_stop(self):
         for steps in ([["stop", 0], ["left", 1]], [["stop", 5]]):

@@ -1,6 +1,7 @@
 """Always-on wake-word voice frontend, emotional TTS, and dh.brain bridge for WALL-E."""
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import numpy as np
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 from motion import Motion
+from decision import describe
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -190,7 +192,7 @@ class Voice:
         self._asr_pool = ThreadPoolExecutor(1, thread_name_prefix="walle-asr")
         self._brain_pool = ThreadPoolExecutor(1, thread_name_prefix="walle-brain")
         self.pool = self._brain_pool
-        self.brain = self._brain_pool.submit(Brain, db_path)
+        self.brain = self._brain_pool.submit(self._init_brain, db_path)
 
         # Legacy public attributes (read directly by test_speech.py & display_sim.py)
         self.stream = None
@@ -200,6 +202,14 @@ class Voice:
         self.until = 0.0
         self.motion = None
         self.previous = None
+        self.speed_scale = 1.0
+        self.neck_deg = 0.0
+        self.agent_state = "idle"
+        self._interrupted_plan: list[tuple] = []
+        self._obstacle_info: dict | None = None
+        self._pose_snapshot: dict = {"x": 0.0, "z": 0.0, "yaw_deg": 0.0}
+        self._last_sim_time = 0.0
+        self._events: list[tuple] = []
         self.handsfree = initial_mode != "off"
         self.speaker = None
         self.playing = False
@@ -433,6 +443,82 @@ class Voice:
             self.status = "WAKE: SLEEP (say 小星 / 瓦力)"
         return mode
 
+    def set_listen_mode(self, mode: str) -> str:
+        """Switch listen mode by voice without aborting the remaining plan."""
+        wake = self._ensure_wake()
+        if wake.mode == mode:
+            return mode
+        wake.set_mode(mode)
+        self.handsfree = mode != "off"
+        if mode == "off":
+            self._close_bg_stream()
+        else:
+            self._ensure_bg_stream()
+            if mode == "wake":
+                wake.activate(time.monotonic())
+        return mode
+
+    def pop_events(self) -> list[tuple]:
+        """Non-motion control events (camera/env/teleport...) for the host loop."""
+        events = getattr(self, "_events", None)
+        if not events:
+            return []
+        self._events = []
+        return events
+
+    def _init_brain(self, db_path: str | Path | None = None):
+        b = Brain(db_path)
+        conv = getattr(b, "conv", None)
+        if conv is not None:
+            conv.state_provider = self.live_state
+        return b
+
+    def update_pose(self, x: float, z: float, yaw_deg: float, sim_time: float = 0.0) -> None:
+        self._pose_snapshot = {
+            "x": round(float(x), 2),
+            "z": round(float(z), 2),
+            "yaw_deg": round(float(yaw_deg), 1),
+        }
+        self._last_sim_time = float(sim_time)
+
+    def neck_rad(self) -> float:
+        motion = self.motion
+        if motion is not None and hasattr(motion, "neck_rad"):
+            self.neck_deg = float(getattr(motion, "neck_deg", self.neck_deg))
+            return float(motion.neck_rad())
+        return math.radians(float(getattr(self, "neck_deg", 0.0)))
+
+    def live_state(self) -> dict:
+        motion = self.motion
+        pose = getattr(self, "_pose_snapshot", {"x": 0.0, "z": 0.0, "yaw_deg": 0.0})
+        if motion is not None and hasattr(motion, "snapshot"):
+            ms = motion.snapshot(None)
+            state = "moving"
+        else:
+            ms = {
+                "action": "idle",
+                "target": None,
+                "travelled": 0.0,
+                "remaining": 0.0,
+                "speed_multiplier": round(float(getattr(self, "speed_scale", 1.0)), 2),
+                "default_speed": round(float(getattr(self, "speed_scale", 1.0)), 2),
+                "neck_deg": round(float(getattr(self, "neck_deg", 0.0)), 1),
+            }
+            state = getattr(self, "agent_state", "idle")
+        return {
+            "state": state,
+            "position": {"x": pose.get("x", 0.0), "z": pose.get("z", 0.0)},
+            "heading_deg": pose.get("yaw_deg", 0.0),
+            "listen_mode": self.listen_mode(),
+            "obstacle": getattr(self, "_obstacle_info", None),
+            **ms,
+        }
+
+    def drive_speed(self) -> float:
+        """Wheel-speed multiplier for the active voice motion step."""
+        motion = self.motion
+        return float(getattr(motion, "speed", 1.0)) if motion is not None else 1.0
+
     def _stop_tasks_only(self, *, request_stop: bool = True) -> None:
         self._bump_capture_gen()
         self._bump_epoch()
@@ -470,9 +556,56 @@ class Voice:
     def emergency_stop(self) -> None:
         """Space key / voice stop: brake immediately and abort old turn, keeping listen mode."""
         self._stop_tasks_only(request_stop=True)
+        self.agent_state = "stopped"
         if self._ensure_wake().mode == "wake":
             self._ensure_wake().activate(time.monotonic())
         self.status = "STOPPED"
+
+    def report_obstacle(self, d=None, message: str | None = None) -> None:
+        """Stop motion on collision, record remaining plan, speak once and wait for user reply."""
+        motion = self.motion
+        rem_plan = []
+        snap = {}
+        if motion is not None:
+            if hasattr(motion, "remaining_plan") and d is not None:
+                rem_plan = motion.remaining_plan(d)
+            if hasattr(motion, "snapshot"):
+                snap = motion.snapshot(d)
+        self._stop_tasks_only(request_stop=True)
+        self._interrupted_plan = list(rem_plan)
+        self.agent_state = "waiting_for_reply"
+        travelled = snap.get("travelled", 0.0) if snap else 0.0
+        remaining = snap.get("remaining", 0.0) if snap else 0.0
+        action = snap.get("action", "") if snap else ""
+        self._obstacle_info = {
+            "action": action,
+            "travelled_m": round(float(travelled), 2),
+            "remaining_m": round(float(remaining), 2),
+        }
+        if message is None:
+            if action in ("forward", "back") and snap.get("target"):
+                message = (
+                    f"哎呀，前面碰到障碍了，我已经停下来了。"
+                    f"走了{travelled:.1f}米，还剩{remaining:.1f}米。接下来怎么走？"
+                )
+            else:
+                message = "哎呀，前面碰到障碍了，我已经停下来了。你希望我接下来往哪边走？"
+        wake = self._ensure_wake()
+        if wake.mode in ("wake", "direct"):
+            wake.activate(time.monotonic())
+        self.status = "碰到障碍，等待回复"
+        conv = self._conv()
+        prosody = None
+        if conv is not None:
+            try:
+                conv.turns.append(f"小星：{message}")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                prosody = conv.current_prosody()
+            except Exception:  # noqa: BLE001
+                prosody = None
+        self.speak(message, prosody=prosody)
 
     def cancel(self) -> None:
         """Full cancel (preserves test_speech.py contract: sets handsfree=False, poll returns None)."""
@@ -796,11 +929,9 @@ class Voice:
 
         # ev.kind == "turn"
         print(f"ASR [{wake.state(now)}] {ev.text}", flush=True)
-        # Barge-in interrupts old speech/motion/LLM immediately.
+        # Barge-in interrupts old speech/LLM immediately, but keeps chassis motion running
+        # so chatting, status queries, or speed adjustments don't kill an ongoing walk.
         self._stop_speaker()
-        if self.motion is not None:
-            self.motion = None
-            self._stop_requested = True
         if self._brain_future is not None:
             self._brain_future.cancel()
             self._brain_future = None
@@ -844,8 +975,8 @@ class Voice:
                 self.status = "Speaking"
                 self.until = now + 0.6
                 return "stop"
-            self.motion = Motion(action)
-            self.status = " > ".join(f"{k} {v:g}" for k, v in action)
+            self.motion = Motion(action, speed=getattr(self, "speed_scale", 1.0))
+            self.status = " > ".join(describe(s) for s in action)
             return "stop"
         return None
 
@@ -974,13 +1105,56 @@ class Voice:
                 self.speak(res.reply, prosody=res.prosody, epoch=ep)
                 if wake is not None and wake.mode == "wake":
                     wake.activate(now)
-                if action and action[0][0] != "stop":
-                    self.motion = Motion(action)
-                    self.status = " > ".join(f"{k} {v:g}" for k, v in action)
-                else:
+                if not action:
+                    # Pure chat: keep active motion running.
+                    if self.motion is None:
+                        self.status = "Speaking"
+                        self.until = now + 0.6
+                    return ret
+                if action[0][0] == "stop":
                     self.motion = None
-                    self.status = "Speaking"
-                    self.until = now + 0.6
+                    self._interrupted_plan = []
+                    self.agent_state = "stopped"
+                    self.status = "STOPPED"
+                    return "stop"
+                inline_only = all(
+                    s[0] in ("speed", "adjust_speed", "pan", "look_around", "listen", "status")
+                    for s in action
+                )
+                if self.motion is not None and inline_only:
+                    for s in action:
+                        act, val = s[0], s[1]
+                        if act == "speed":
+                            self.speed_scale = float(val)
+                            self.motion.default_speed = float(val)
+                        elif act == "adjust_speed":
+                            self.motion.adjust_speed(float(val), getattr(self, "_last_sim_time", None))
+                        elif act == "pan":
+                            self.neck_deg = float(val)
+                            self.motion.neck_deg = float(val)
+                        elif act == "listen":
+                            try:
+                                self.set_listen_mode(str(val))
+                            except Exception:  # noqa: BLE001
+                                pass
+                    return ret
+                # Expand explicit resume into previously interrupted plan.
+                expanded: list[tuple] = []
+                for s in action:
+                    if s[0] == "resume":
+                        expanded.extend(self._interrupted_plan)
+                        self._interrupted_plan = []
+                    elif s[0] != "status":
+                        expanded.append(s)
+                if not expanded:
+                    if self.motion is None:
+                        self.status = "Speaking"
+                        self.until = now + 0.6
+                    return ret
+                self._obstacle_info = None
+                self.agent_state = "moving"
+                self.motion = Motion(expanded, speed=getattr(self, "speed_scale", 1.0), neck_deg=getattr(self, "neck_deg", 0.0))
+                self.status = " > ".join(describe(s) for s in expanded)
                 return "stop"
 
         # Proactive greeting on startup (once, only when not OFF and not running demo)
@@ -1082,11 +1256,29 @@ class Voice:
         return ret
 
     def advance(self, d):
-        cmd = self.motion.step(d)
-        if self.motion.finished:
-            self.previous = self.motion.finished
+        motion = self.motion
+        cmd = motion.step(d)
+        events = motion.pop_events() if hasattr(motion, "pop_events") else []
+        for ev in events:
+            if ev[0] == "speed":
+                self.speed_scale = float(ev[1])
+            elif ev[0] == "pan":
+                self.neck_deg = float(ev[1])
+            elif ev[0] in ("look_around", "status"):
+                pass
+            elif ev[0] == "listen":
+                try:
+                    self.set_listen_mode(str(ev[1]))
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                self._events = list(getattr(self, "_events", []) or []) + [ev]
+        if motion.finished:
+            self.previous = motion.finished
         if cmd is None:
             self.motion = None
+            if getattr(self, "agent_state", "") == "moving":
+                self.agent_state = "idle"
             now = time.monotonic()
             self.until = now
             # Refresh continuous dialogue window after motion finishes.

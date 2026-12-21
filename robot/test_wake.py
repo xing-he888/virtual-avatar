@@ -39,13 +39,14 @@ class StopAndControlTests(unittest.TestCase):
         for text in (
             "停", "停下", "停止", "别动", "急停", "刹车", "小星，停下", "瓦力别动", "马上停！",
             "停停停", "停，停，停！", "停下停下停下", "停，小星",
+            "好停" + "停" * 60, "好，停", "好的，停下",
         ):
             with self.subTest(text=text):
                 self.assertTrue(is_emergency_stop(text))
                 self.assertFalse(is_noise_transcript(text))
 
     def test_emergency_stop_negative(self):
-        for text in ("别停", "不要停", "不停", "停了吗？", "为什么停", "如果停下来", "他说停"):
+        for text in ("别停", "不要停", "不停", "停了吗？", "为什么停", "如果停下来", "他说停", "他说停停停"):
             with self.subTest(text=text):
                 self.assertFalse(is_emergency_stop(text))
 
@@ -64,6 +65,9 @@ class EchoAndNoiseTests(unittest.TestCase):
         self.assertTrue(is_echo("我先向左转九十度", spoken, speaking=True))
         self.assertTrue(is_echo("好的我先向左转", spoken, speaking=False, since_end=0.5))
         self.assertFalse(is_echo("我先向左转九十度", spoken, speaking=False, since_end=3.0))
+        # Partial action echo caught inside 2.0s tail window; opposite direction still allowed.
+        self.assertTrue(is_echo("先走两米吧", "好，那我往前走两米。", speaking=False, since_end=1.6))
+        self.assertFalse(is_echo("往后退两米", "好，那我往前走两米。", speaking=False, since_end=1.6))
 
     def test_echo_never_blocks_stop_or_new_wake_command(self):
         spoken = "好的，我停下来准备重新出发。"
@@ -75,6 +79,9 @@ class EchoAndNoiseTests(unittest.TestCase):
         self.assertTrue(is_noise_transcript("谢谢观看。"))
         self.assertTrue(is_noise_transcript("哈哈哈哈哈哈"))
         self.assertTrue(is_noise_transcript("低音量幻觉", no_speech_prob=0.9, avg_logprob=-1.2))
+        self.assertTrue(is_noise_transcript("高压缩比复读", compression_ratio=2.8))
+        self.assertTrue(is_noise_transcript("前缀加上刺刺刺刺刺刺刺刺刺刺"))
+        self.assertFalse(is_noise_transcript("好好好，往前走"))
         self.assertFalse(is_noise_transcript("小星，往前走半米", no_speech_prob=0.05, avg_logprob=-0.2))
 
 

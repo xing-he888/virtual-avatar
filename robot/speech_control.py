@@ -20,7 +20,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from dialogue import Conversation, TurnResult, create_mind  # noqa: E402
-from wake import ACTIVE, OFF, SLEEP, WakeSession, is_noise_transcript  # noqa: E402
+from wake import (  # noqa: E402
+    ACTIVE,
+    OFF,
+    SLEEP,
+    WakeSession,
+    collapse_repeats,
+    is_emergency_stop,
+    is_noise_transcript,
+)
+
+_ALLOWED_WHISPER_MODELS = frozenset({"base", "small", "medium"})
 
 WORDS = ("你能听见我说话吗", "现在向左转", "往前走一下，让我看看", "刚才你做了什么")
 # Neutral prompt avoids biasing Whisper to hallucinate wake words during background noise.
@@ -67,8 +77,16 @@ class Brain:
         import whisper
 
         torch.set_num_threads(4)
+        model_name = (
+            os.getenv("WALLE_WHISPER_MODEL")
+            or os.getenv("WALL_E_WHISPER_MODEL")
+            or "base"
+        ).strip().lower()
+        if model_name not in _ALLOWED_WHISPER_MODELS:
+            model_name = "base"
+        self.asr_model_name = model_name
         self.asr = whisper.load_model(
-            "base", device="cpu", download_root=str(ROOT / "models/whisper")
+            model_name, device="cpu", download_root=str(ROOT / "models/whisper")
         )
         self.mind = create_mind(db_path=db_path)
         self.conversation = Conversation(
@@ -76,25 +94,50 @@ class Brain:
         )
         self._asr_lock = threading.Lock()
 
-    def decode(self, audio) -> str:
+    def decode_with_meta(self, audio) -> tuple[str, str]:
+        """Decode audio and return (text, quality) where quality is stop/ok/uncertain/reject."""
         if len(audio) < 4000 or np.max(np.abs(audio)) < 0.012 or np.std(audio) < 0.002:
-            return ""
+            return "", "reject"
         with self._asr_lock:
             result = self.asr.transcribe(
                 audio,
                 language="zh",
                 fp16=False,
                 temperature=0,
+                condition_on_previous_text=False,
+                compression_ratio_threshold=2.2,
+                logprob_threshold=-0.8,
+                no_speech_threshold=0.6,
                 initial_prompt=NEUTRAL_PROMPT,
             )
-        text = (result.get("text") or "").strip()
+        raw_text = (result.get("text") or "").strip()
+        if not raw_text:
+            return "", "reject"
+        if is_emergency_stop(raw_text):
+            return "停", "stop"
         segs = result.get("segments") or []
-        if segs:
-            avg_lp = float(np.mean([s.get("avg_logprob", 0.0) for s in segs]))
-            no_sp = float(np.max([s.get("no_speech_prob", 0.0) for s in segs]))
-            if is_noise_transcript(text, no_speech_prob=no_sp, avg_logprob=avg_lp):
-                return ""
-        elif is_noise_transcript(text):
+        avg_lp = float(np.mean([s.get("avg_logprob", 0.0) for s in segs])) if segs else 0.0
+        no_sp = float(np.max([s.get("no_speech_prob", 0.0) for s in segs])) if segs else 0.0
+        comp_r = float(np.max([s.get("compression_ratio", 0.0) for s in segs])) if segs else 0.0
+        if is_noise_transcript(
+            raw_text,
+            no_speech_prob=no_sp,
+            avg_logprob=avg_lp,
+            compression_ratio=comp_r,
+        ):
+            return "", "reject"
+        text = collapse_repeats(raw_text).strip()
+        if not text:
+            return "", "reject"
+        if is_emergency_stop(text):
+            return "停", "stop"
+        if segs and avg_lp < -0.65:
+            return text, "uncertain"
+        return text, "ok"
+
+    def decode(self, audio) -> str:
+        text, quality = self.decode_with_meta(audio)
+        if quality == "reject":
             return ""
         return text
 
@@ -140,7 +183,7 @@ def sample(word: str):
 class Voice:
     """Asynchronous voice & mind controller keeping full backward compatibility."""
 
-    def __init__(self, initial_mode: str = "wake", db_path: str | Path | None = None):
+    def __init__(self, initial_mode: str = "direct", db_path: str | Path | None = None):
         import sounddevice as sd
 
         self.sd = sd
@@ -541,7 +584,7 @@ class Voice:
             self._bg_buf.clear()
 
         speaking = self.is_speaking()
-        in_echo_tail = speaking or (now - getattr(self, "_spoke_end_t", 0.0) < 1.2)
+        in_echo_tail = speaking or (now - getattr(self, "_spoke_end_t", 0.0) < 2.0)
         # Higher energy gate while TTS is playing reduces self-echo false triggers.
         rms_thresh = 0.011 if speaking else 0.0045
         silence_limit = 0.70 if speaking else 0.78
@@ -656,7 +699,13 @@ class Voice:
         while len(asr_q) >= 4:
             old_fut, *_ = asr_q.popleft()
             old_fut.cancel()
-        fut = self._asr_pool.submit(lambda: self.brain.result().decode(audio))
+        def _run_asr():
+            b = self.brain.result()
+            if hasattr(b, "decode_with_meta"):
+                return b.decode_with_meta(audio)
+            return b.decode(audio), "ok"
+
+        fut = self._asr_pool.submit(_run_asr)
         asr_q.append((fut, gen, manual, time.monotonic() + 12.0, meta or {}))
         if manual or self._ensure_wake().state() == ACTIVE:
             self.status = "Recognizing..."
@@ -683,9 +732,29 @@ class Voice:
         self.status = "Thinking | dh.brain"
 
     def _handle_decoded_text(
-        self, text: str, *, manual: bool, now: float, meta: dict | None = None
+        self,
+        text: str,
+        *,
+        manual: bool,
+        now: float,
+        meta: dict | None = None,
+        quality: str = "ok",
     ) -> None:
         wake = self._ensure_wake()
+        # Emergency stops always pass immediately regardless of confidence score.
+        if quality == "stop" or is_emergency_stop(text):
+            print(f"[VOICE STOP] {text}", flush=True)
+            self.emergency_stop()
+            conv = self._conv()
+            if conv is not None:
+                self._brain_pool.submit(conv.record_stop, text)
+            self.speak("好，停下了。", epoch=self._epoch_now())
+            self.status = "STOPPED (voice)"
+            return
+        # Guard emotion & memory from low-confidence Whisper garble.
+        if quality in ("reject", "uncertain") and not manual:
+            print(f"[ASR {quality}] {text}", flush=True)
+            return
         # Use capture-time echo state when available so slow ASR cannot bypass echo suppression.
         if meta:
             speaking = bool(meta.get("overlapped", False))
@@ -818,7 +887,12 @@ class Voice:
 
         if self.status.startswith("Loading"):
             wake = self._ensure_wake()
-            self.status = "WAKE: SLEEP (say 小星 / 瓦力)" if wake.mode == "wake" else "Ready"
+            if wake.mode == "direct":
+                self.status = "DIRECT listening"
+            elif wake.mode == "wake":
+                self.status = "WAKE: SLEEP (say 小星 / 瓦力)"
+            else:
+                self.status = "Ready"
 
         # Legacy path (supports Voice.__new__(Voice) tests and synthetic demo)
         if self.pending:
@@ -853,12 +927,18 @@ class Voice:
                 break
             asr_q.popleft()
             try:
-                text = fut.result()
+                raw_out = fut.result()
+                if isinstance(raw_out, tuple) and len(raw_out) == 2:
+                    text, quality = raw_out
+                else:
+                    text, quality = raw_out, "ok"
             except Exception as exc:  # noqa: BLE001
                 print(f"ASR error: {type(exc).__name__}", flush=True)
-                text = ""
+                text, quality = "", "reject"
             if text:
-                self._handle_decoded_text(text, manual=manual, now=now, meta=meta)
+                self._handle_decoded_text(
+                    text, manual=manual, now=now, meta=meta, quality=quality
+                )
                 if getattr(self, "_stop_requested", False):
                     self._stop_requested = False
                     return "stop"

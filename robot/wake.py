@@ -25,12 +25,20 @@ _WAKE_TAIL_RE = re.compile(rf"[，,、\s]+{WAKE_ALIASES}[吧呀啊啦哦哈！!�
 
 _STOP_ITEM = r"(?:停下来|停下|停止|停住|急停|刹车|刹住|别动|不要动|不许动|站住|定住|暂停|停一停|停一下|停)"
 _STOP_CORE = rf"{_STOP_ITEM}(?:[，,、\s！!]*{_STOP_ITEM})*"
-_STOP_PREFIX = rf"^(?:(?:{_GREETING})?{WAKE_ALIASES}[，,、\s！!]*)?(?:请|帮我|给我|你|快点|快|赶紧|赶快|马上|立刻|立即|现在|原地|紧急|直接|[，,、\s！!])*"
+_STOP_PREFIX = rf"^(?:(?:{_GREETING})?{WAKE_ALIASES}[，,、\s！!]*)?(?:好的|好|嗯|啊|行|对|请|帮我|给我|你|快点|快|赶紧|赶快|马上|立刻|立即|现在|原地|紧急|直接|[，,、\s！!])*"
 _STOP_SUFFIX = rf"(?:[，,、\s！!]*{WAKE_ALIASES})?[啊呀啦吧哦哈！!。，,\s]*$"
 _STOP_FULL_RE = re.compile(rf"{_STOP_PREFIX}{_STOP_CORE}{_STOP_SUFFIX}")
+_STOP_REPEAT_NORM_RE = re.compile(r"^(?:好|好的|嗯|啊|行|对)?停{2,}[吧啊呀]*$")
 _STOP_NEG_OR_META_RE = re.compile(
     r"(?:别停|不要停|不用停|不停|没停|不会停|停了吗|停没停|为什么停|怎么停|如果停|假设停|比如停|他说停|她说停|我说停|你说停|叫.*停)"
 )
+
+_SINGLE_CHAR_RUN_RE = re.compile(r"(.)\1{3,}")
+_PHRASE_RUN_RE = re.compile(r"(.{2,4}?)\1{2,}")
+
+# Action-echo helpers (used only inside the short post-TTS echo tail window).
+_ECHO_DIST_RE = re.compile(r"([零一二两三四五六七八九十半\d]+(?:\.\d+)?)\s*(?:米|厘米|公分|分米|步|度)")
+_ECHO_OPPOSITE_PAIRS = (("左", "右"), ("前", "后"), ("进", "退"))
 
 _CTRL_VERB_RE = re.compile(
     r"(?:前进|前行|直走|直行|往前|向前|前移|前挪|后退|倒退|倒车|往后|向后|退后|后撤|后移|后挪|"
@@ -64,36 +72,59 @@ def normalize_text(text: str) -> str:
     return _PUNCT_RE.sub("", text).lower()
 
 
+def collapse_repeats(text: str) -> str:
+    """Collapse greedy Whisper repetition loops while keeping normal short repeats like 好好好."""
+    if not isinstance(text, str) or not text:
+        return ""
+    out = _SINGLE_CHAR_RUN_RE.sub(r"\1", text)
+    out = _PHRASE_RUN_RE.sub(r"\1", out)
+    return out
+
+
+def _has_dominant_repeat(norm: str) -> bool:
+    """Detect repetition loops anywhere in the transcript covering >= 70% of length."""
+    n = len(norm)
+    if n >= 6 and len(set(norm)) == 1:
+        return True
+    if n < 8:
+        return False
+    covered = 0
+    for m in _SINGLE_CHAR_RUN_RE.finditer(norm):
+        covered += m.end() - m.start()
+    for m in _PHRASE_RUN_RE.finditer(norm):
+        covered += m.end() - m.start()
+    return (covered / n) >= 0.7
+
+
 def is_noise_transcript(
     text: str,
     *,
     no_speech_prob: float = 0.0,
     avg_logprob: float = 0.0,
+    compression_ratio: float = 0.0,
 ) -> bool:
-    """Reject empty, hallucinated, or highly repetitive Whisper silence outputs."""
+    """Reject empty, hallucinated, low-confidence, or highly repetitive Whisper outputs."""
     norm = normalize_text(text)
     if not norm:
         return True
-    # Never filter out unambiguous or repeated emergency stops (e.g. "停下停下停下").
+    # Never filter out unambiguous or repeated emergency stops (e.g. "好停停停停...").
     if is_emergency_stop(text):
         return False
-    if no_speech_prob >= 0.72 and avg_logprob <= -0.8:
+    if compression_ratio > 2.4:
+        return True
+    if avg_logprob < -1.0:
+        return True
+    if no_speech_prob > 0.6 and avg_logprob < -0.6:
         return True
     if norm in _HALLUCINATION_EXACT:
         return True
-    if len(norm) >= 6 and len(set(norm)) == 1:
+    if _has_dominant_repeat(norm):
         return True
-    # Detect simple repeated 2-4 char loops like "哈哈哈哈哈哈" or "谢谢谢谢谢谢".
-    for unit_len in (2, 3, 4):
-        if len(norm) >= unit_len * 3:
-            unit = norm[:unit_len]
-            if unit * (len(norm) // unit_len) == norm[: unit_len * (len(norm) // unit_len)]:
-                return True
     return False
 
 
 def is_emergency_stop(text: str) -> bool:
-    """Return True for unambiguous immediate stop commands."""
+    """Return True for unambiguous immediate stop commands (including repeated Whisper loops)."""
     if not isinstance(text, str):
         return False
     raw = text.strip()
@@ -101,7 +132,11 @@ def is_emergency_stop(text: str) -> bool:
         return False
     if "?" in raw or "？" in raw:
         return False
-    return bool(_STOP_FULL_RE.fullmatch(raw))
+    norm = normalize_text(raw)
+    if _STOP_REPEAT_NORM_RE.fullmatch(norm):
+        return True
+    collapsed = collapse_repeats(raw)
+    return bool(_STOP_FULL_RE.fullmatch(raw) or _STOP_FULL_RE.fullmatch(collapsed))
 
 
 def is_control_intent(text: str) -> bool:
@@ -147,13 +182,31 @@ def _char_bigrams(s: str) -> set[str]:
     return {s[i : i + 2] for i in range(len(s) - 1)}
 
 
+def _is_action_echo(norm_in: str, norm_out: str) -> bool:
+    """Catch partial action echoes like '先走两米吧' after '好，那我往前走两米'."""
+    in_dists = set(_ECHO_DIST_RE.findall(norm_in))
+    out_dists = set(_ECHO_DIST_RE.findall(norm_out))
+    if not in_dists or not (in_dists & out_dists):
+        return False
+    # Never swallow an opposite direction command (e.g. user says 后退/左转 right after 前进/右转).
+    for a, b in _ECHO_OPPOSITE_PAIRS:
+        if (a in norm_in and b in norm_out and a not in norm_out) or (
+            b in norm_in and a in norm_out and b not in norm_out
+        ):
+            return False
+    for verb in ("走", "退", "转", "挪"):
+        if verb in norm_in and verb in norm_out:
+            return True
+    return False
+
+
 def is_echo(
     text: str,
     last_spoken: str,
     *,
     speaking: bool = False,
     since_end: float = 999.0,
-    echo_window_s: float = 1.2,
+    echo_window_s: float = 2.0,
 ) -> bool:
     """Detect whether transcript is likely the robot hearing its own TTS output.
 
@@ -174,6 +227,8 @@ def is_echo(
     if woken and rest and normalize_text(rest) not in norm_out:
         return False
     if len(norm_in) >= 2 and norm_in in norm_out:
+        return True
+    if _is_action_echo(norm_in, norm_out):
         return True
     in_bg = _char_bigrams(norm_in)
     out_bg = _char_bigrams(norm_out)

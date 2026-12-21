@@ -12,15 +12,15 @@
 
 架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-## 当前进度 · 瓦力已接入完整小星内核、常驻语音唤醒与主动搭话
+## 当前进度 · 瓦力已接入完整小星内核、常驻语音直听与主动搭话
 
-第一版已合入 `main`（`73feb92`），现已完成完整 `dh.brain` 主图接入、常驻语音唤醒与主动交互升级。外壳可在 [Blender](robot/WALL-E.blend) 中编辑，在 macOS 上启动[小星语音驾驶](robot/小星语音驾驶.command)后默认进入常驻唤醒模式（`WAKE: SLEEP`）：直接喊「小星」或「瓦力」即可唤醒并进入 15 秒连续对话窗口（`WAKE: ACTIVE`），也可连说「小星，往前走半米」。播报或运动期间说「停 / 停下 / 停停停 / 别动」或喊唤醒词可立即语音急停与打断。按 `H` 切换 `WAKE → DIRECT → OFF`，按住或轻按 `V` 手动说话，空格立即急停并保留监听模式，`T` 播放合成演示，`Esc` 退出。
+第一版已合入 `main`（`73feb92`），现已完成完整 `dh.brain` 主图接入、常驻语音直听与主动交互升级。外壳可在 [Blender](robot/WALL-E.blend) 中编辑，在 macOS 上启动[小星语音驾驶](robot/小星语音驾驶.command)后默认进入**常驻语音直听模式（`DIRECT`）**：无需叫名字，直接开口就能聊天或下达移动指令。播报或运动期间说「停 / 停下 / 停停停 / 别动」可立即语音急停与打断。按 `H` 切换 `DIRECT → OFF → WAKE → DIRECT`（需要唤醒词时可切到 `WAKE` 喊「小星」或「瓦力」），按住或轻按 `V` 手动说话，空格立即急停并保留监听模式，`T` 播放合成演示，`Esc` 退出。
 
 底层拆分独立 ASR 与大脑线程池，完整运行 `dh.brain`（`begin`/`run` + `epoch` 打断安全 + `LateExtractor` + 后台 `affect_clock`/`idle`），记忆独立持久化于 `data/walle_sim/walle_sim.db`（连带独立 `chroma/` 与 `persona.md`，不污染日常库 `data/xiaoxing.db`）。就绪后会按历史间隔主动打招呼；空闲游移（`IDLE_WANDER_S`）产生的联想会回注下一轮对话，并在冷却与非静默时段（避开 23:00–08:00）主动用一句短口语搭话、打开 15 秒连续回复窗。默认单次前台大模型调用并按 `prosody` 调制系统语音语速（设 `WALLE_TTS=cosyvoice` 可切换 CosyVoice3）。
 
-- **已验证**　44 项 `robot/` 本地测试通过（涵盖唤醒词、急停、回声抑制、ASR 队列、`dh.brain` 具身适配、持久化隔离、启动问候与主动搭话）、`robot/sim.py --check`、`tests/test_brain_graph.py`（50 项断言）、`tests/test_regulation.py`、`tests/test_associations.py` 均通过。
-- **当前限制**　使用隐藏差速轮，履带板尚未逐节运动。仿真记忆仍与日常库隔离。摄像头功能尚未接入仿真，瓦力暂时不能看物找路。真实麦克风的 VAD 能量门限与回声窗口仍需实测微调。
-- **下一步**　实测真实麦克风唤醒、打断与主动搭话体验，随后接入模拟摄像头，再评估跨会话记忆共享。
+- **已验证**　已完成 74 秒真机麦克风实测（主动问候、免唤醒直听、多步前进/转向、超限拦截与回声抑制均跑通），并基于实测修复了 Whisper `base` 复读（「好停停停…」）、乱码词（「光泽滚」）情绪误伤和部分动作回声（2.0s 尾窗+距离语义匹配），支持 `WALLE_WHISPER_MODEL` 切换 `base/small/medium`。45 项 `robot/` 本地测试通过，`tests/test_brain_graph.py`（50 项断言）、`tests/test_regulation.py`、`tests/test_emo_gate.py`（19 项断言）均通过。
+- **当前限制**　使用隐藏差速轮，履带板尚未逐节运动。仿真记忆仍与日常库隔离。摄像头功能尚未接入仿真，瓦力暂时不能看物找路。Whisper `base` 对中文嘈杂口语识别仍偏弱（可按需切到 `small`）。
+- **下一步**　用修复后的版本做一轮真机复测，评估是否切换 Whisper `small`，随后接入模拟摄像头，再评估跨会话记忆共享。
 
 ## 摄像头本地识别与情绪联动
 

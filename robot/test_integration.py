@@ -163,6 +163,49 @@ class DialogueBrainIntegrationTests(unittest.TestCase):
             compute_say_rate({"rate": 0.8, "tone": "sad"}),
         )
 
+    def test_valence_gun_context_and_uncertain_asr_blocked(self):
+        from dh.extract.rules import Extractor
+        import time
+        from collections import deque
+        from concurrent.futures import Future
+        from speech_control import Voice
+        from wake import WakeSession
+
+        # Real insults stay negative; garbled/normal compound words stay neutral.
+        self.assertLess(Extractor.valence("滚"), 0)
+        self.assertLess(Extractor.valence("你滚"), 0)
+        self.assertLess(Extractor.valence("给我滚"), 0)
+        self.assertLess(Extractor.valence("滚开"), 0)
+        self.assertEqual(Extractor.valence("看我运气只会有点光泽滚。"), 0)
+        self.assertEqual(Extractor.valence("轮子在滚动"), 0)
+
+        # Low-confidence uncertain ASR must not reach brain or affect mood.
+        v = Voice.__new__(Voice)
+        v.brain = Future()
+        v.brain.set_result(Mock())
+        v.stream = None
+        v.status = "DIRECT listening"
+        v.motion = None
+        v.speaker = None
+        v.playing = False
+        v.handsfree = True
+        v.demo = []
+        v.pending = None
+        v.expires = 0.0
+        v._wake = WakeSession(mode="direct")
+        v._capture_gen = 0
+        v._brain_future = None
+        v._stop_requested = False
+        v._bg_stream = None
+        v._last_spoken = ""
+        v._spoke_end_t = 0.0
+        v._dispatch_turn = Mock()
+        f_unc = Future()
+        f_unc.set_result(("看我运气只会有点光泽滚", "uncertain"))
+        v._asr_queue = deque([(f_unc, 0, False, time.monotonic() + 10.0, {})])
+        v.poll()
+        v._dispatch_turn.assert_not_called()
+
     def test_asr_queue_preserves_stop_and_returns_stop_immediately(self):
         import threading
         import time

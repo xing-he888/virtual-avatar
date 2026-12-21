@@ -378,6 +378,15 @@ class Extractor:
             for w in words:
                 i = text.find(w)
                 while i >= 0:
+                    # Single-char "滚" only counts as an insult/command, not in words like 滚动/滚轮/光泽滚.
+                    if w == "滚":
+                        prev = text[i - 1] if i > 0 else ""
+                        nxt = text[i + 1] if i + 1 < len(text) else ""
+                        ok_prev = prev in ("", " ", "，", ",", "。", "！", "!", "？", "?", "你", "我", "他", "她", "为", "快", "别", "不", "滚")
+                        ok_next = nxt in ("", " ", "，", ",", "。", "！", "!", "？", "?", "开", "蛋", "吧", "啊", "啦", "呀", "远")
+                        if not (ok_prev and ok_next):
+                            i = text.find(w, i + 1)
+                            continue
                     if text[max(0, i - 2):i].endswith(_NEGATORS):
                         score -= sign
                     else:

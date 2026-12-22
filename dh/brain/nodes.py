@@ -220,7 +220,9 @@ def node_compose(dh, st):
     # 落库），点查命中就直接答——省掉整趟 RAG，措辞走来源分级。
     # 开放问句（无主体，如「你觉得生活有什么意义」）不问老师——解析必然
     # 失败，白烧一次调用（回归实测抓过）。
+    skip_parser = emb and emb.get("skip_question_parser")
     if (not is_ctrl and st.get("llm_chat") is not None and st.get("parsed") is None
+            and not (skip_parser and skip_parser(st["text"]))
             and looks_like_question(st["text"])):
         with dh.store.lock:
             has_subject = ("我" in st["text"] or dh.ex.find_entities(st["text"]))

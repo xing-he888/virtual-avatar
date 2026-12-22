@@ -150,6 +150,9 @@ def is_control_intent(text: str) -> bool:
         return False
     if is_emergency_stop(text):
         return True
+    # A library opening-hours question is not a request to change spawn point.
+    if re.search(r"图书馆(?:今天|明天)?(?:几点|什么时候)(?:开门|闭馆|开放|关门)", text):
+        text = text.replace("图书馆", "")
     return bool(_CTRL_VERB_RE.search(text))
 
 

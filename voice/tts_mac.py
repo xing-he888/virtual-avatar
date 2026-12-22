@@ -21,11 +21,14 @@
     COSYVOICE_DIR      源码目录        （默认 <项目>/third_party/CosyVoice）
     VOICE_MODEL_NAME   模型子目录名    （默认 Fun-CosyVoice3-0.5B）
     VOICE_DEVICE       auto/cuda/mps/cpu（默认 auto：cuda -> mps -> cpu）
-    VOICE_FP16         1 强开半精度    （默认仅 cuda 开——MPS/CPU 部分算子会糊）
+    VOICE_FP16         0 可关闭加速设备的半精度解码
+    VOICE_FAST_MPS     0 可关闭 MPS 解码优化
+    VOICE_MPS_MEM_FRACTION  MPS 进程内存比例，默认 0.55
 """
 import os
 import sys
 import threading
+from collections import OrderedDict
 
 # --- 项目根：由本文件位置推导，不做绝对路径假设 ---
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +58,7 @@ _PROMPT_HEADER = "You are a helpful assistant.<|endofprompt|>"
 _USER_WAV = os.path.join(_PROJECT_ROOT, "data", "voice_default.wav")
 _USER_TXT = _USER_WAV + ".txt"
 if os.environ.get("VOICE_PROMPT_WAV"):
+    _PROMPT_IS_USER = True
     PROMPT_WAV = os.environ["VOICE_PROMPT_WAV"]
     PROMPT_TEXT = (_PROMPT_HEADER
                    + os.environ.get("VOICE_PROMPT_TEXT", "希望你以后能够做的比我还好呦。"))
@@ -106,6 +110,43 @@ def pick_device():
     return want
 
 
+def _fast_mps_decoder(auto, half):
+    """CosyVoice3 uses Qwen hidden states only. Skip its unused text vocabulary logits."""
+    lm = auto.model.llm
+    if type(lm).__name__ != "CosyVoice3LM" or type(lm.llm).__name__ != "Qwen2Encoder":
+        return
+    if half:
+        lm.half()
+        # Keep the ODE solver, speaker features and vocoder in float32. Only
+        # run the expensive DiT matrix operations in half precision.
+        estimator = auto.model.flow.decoder.estimator
+        if type(estimator).__name__ == "DiT":
+            estimator.half()
+            predict = estimator.forward
+
+            def predict_half(x, mask, mu, t, spks, cond, streaming=False):
+                return predict(x.half(), mask.half(), mu.half(), t.half(),
+                               spks.half(), cond.half(), streaming=streaming).float()
+
+            estimator.forward = predict_half
+    encoder = lm.llm
+    backbone = encoder.model.model
+    sample = lm.sampling
+
+    def forward_one_step(xs, masks, cache=None):
+        out = backbone(inputs_embeds=xs, attention_mask=masks[:, -1, :],
+                       output_hidden_states=False, return_dict=True,
+                       use_cache=True, past_key_values=cache)
+        return out.last_hidden_state, out.past_key_values
+
+    # Nucleus sampling iterates scalars. One CPU transfer avoids a GPU sync per scalar.
+    def sample_cpu(scores, decoded, sampling):
+        return sample(scores.float().cpu(), decoded, sampling)
+
+    encoder.forward_one_step = forward_one_step
+    lm.sampling = sample_cpu
+
+
 def _to_device(auto, device):
     """CosyVoice 内部设备探测只认 cuda/cpu（cosyvoice/cli/model.py:36），
     mps 在加载后手工把三个推理模块搬过去。"""
@@ -152,7 +193,7 @@ class _MpsCacheReleaser:
         if self.enabled:
             try:
                 torch.mps.set_per_process_memory_fraction(
-                    float(os.environ.get("VOICE_MPS_MEM_FRACTION", "0.30")))
+                    float(os.environ.get("VOICE_MPS_MEM_FRACTION", "0.55")))
             except Exception as exc:         # noqa: BLE001
                 print(f"      [MPS 内存上限设置失败({exc})，仅靠事后回收]")
                 self.enabled = False
@@ -207,7 +248,8 @@ def _set_tone_slots(fe, source, transcript=None):
 
 
 class TTS:
-    def __init__(self, device=None, fp16=None):
+    def __init__(self, device=None, fp16=None, *, robot=False):
+        self._short_audio = OrderedDict() if robot else None
         print("正在加载模型...")
         _patch_torchaudio_load()
         from cosyvoice.cli.cosyvoice import AutoModel    # 重导入放惰性：轮询/导入本模块零开销
@@ -226,10 +268,13 @@ class TTS:
             try:
                 _to_device(self.model, "mps")
                 _guard_mps_float64(self.model)
+                if os.getenv("VOICE_FAST_MPS", "1") == "1":
+                    _fast_mps_decoder(self.model, fp16)
             except Exception as exc:         # noqa: BLE001
                 print(f"      [MPS 不可用({exc})，退回 CPU]")
                 self.device = "cpu"
                 _to_device(self.model, "cpu")
+                self.model.model.llm.float()
 
         # 预注册音色槽：参考音频编码一次，之后每次合成直接复用（省约 2 秒/次）。
         # 每个语气一个槽——instruct2 的指令只在 prompt_text（LLM 侧）起作用，
@@ -243,7 +288,7 @@ class TTS:
         # 合成」会产出空音频甚至内核报错，先烧一遍合成把管线焐热，之后
         # 用户换参考音才稳定
         try:
-            self._synth("你好。", tone="neutral")
+            self._synth("听得见，你说吧。" if robot else "你好。", tone="neutral")
             print("      [语音管线预热完成]")
         except Exception as exc:             # noqa: BLE001
             print(f"      [预热失败（不影响后续使用）: {exc}]")
@@ -263,6 +308,8 @@ class TTS:
         fe = self.model.frontend
         self.model.add_zero_shot_spk(prompt_text, wav_path, "custom")
         self._timbre = "custom"
+        if getattr(self, "_short_audio", None) is not None:
+            self._short_audio.clear()
         _set_tone_slots(fe, "custom", prompt_text)
         # 注册后立即预热一次新音色：把可能的首合成空生成在这里消耗掉
         try:
@@ -271,6 +318,8 @@ class TTS:
             print(f"      [新音色预热失败（下次合成重试）: {exc}]")
 
     def use_default(self):
+        if getattr(self, "_short_audio", None) is not None:
+            self._short_audio.clear()
         fe = self.model.frontend
         _set_tone_slots(fe, "default", PROMPT_TEXT if _PROMPT_IS_USER else None)
         if _PROMPT_IS_USER:
@@ -304,6 +353,14 @@ class TTS:
             # 时有金属感/电音伪影（用户实测），音色纯净优先——情绪的音高
             # 由模型控制，保留能量调节
             pitch = 1.0
+        # Custom reference slots already encode tone and use fixed native speed.
+        # Cache raw samples only, then apply current energy/pitch on every play.
+        cache = self._short_audio if len(text) <= 36 else None
+        key = (text, name, 1.0 if self._timbre == "custom" else rate)
+        if cache is not None and key in cache:
+            cache.move_to_end(key)
+            return apply_prosody(cache[key].copy(), self.model.sample_rate,
+                                 pitch=pitch, energy=energy)
         chunks = []
         for piece in self._inference(text, name, rate):
             chunks.append(piece["tts_speech"].squeeze(0).cpu().numpy())
@@ -311,6 +368,12 @@ class TTS:
                  else chunks[0].astype("float32"))
         if self._mps_cache is not None:
             self._mps_cache.release()        # 每次合成后归还 MPS 分配池
+        if not audio.size or not np.isfinite(audio).all() or not np.any(audio):
+            raise ValueError("CosyVoice generated invalid audio")
+        if cache is not None:
+            cache[key] = audio.copy()
+            if len(cache) > 24:
+                cache.popitem(last=False)
         return apply_prosody(audio, self.model.sample_rate,
                              pitch=pitch, energy=energy)
 

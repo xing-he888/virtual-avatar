@@ -52,6 +52,12 @@ class LLMClient:
             self._client_key = key
         return client
 
+    def prepare_client(self, timeout):
+        """Initialize SDK without sending a request."""
+        cfg = self._cfg()
+        if cfg["api_key"]:
+            self._openai_client(cfg, timeout)
+
     def masked(self):
         """给前端的打码视图：只有 Key 尾 4 位，绝不回传全文。"""
         key = self._cfg()["api_key"]
@@ -62,7 +68,7 @@ class LLMClient:
                     model=self._cfg()["model"])
 
     def chat_raw(self, messages, tools=None, timeout=60, temperature=None,
-                 max_tokens=16000, max_retries=None):
+                 max_tokens=16000, max_retries=None, stream=False, quick_voice=False):
         """原生 messages + tools（function calling）接口，返回原始响应。
 
         langgraph agent 用它跑工具循环；普通 chat() 是它的单轮糖衣。"""
@@ -73,6 +79,11 @@ class LLMClient:
         kw = dict(model=cfg["model"], messages=messages, max_tokens=max_tokens)
         if temperature is not None:
             kw["temperature"] = temperature
+        if stream:
+            kw["stream"] = True
+        if quick_voice and cfg["model"] == "deepseek-v4.1-flash" and cfg["base_url"].startswith(
+                ("https://cn-beijing.maas.qianwenaiapi.com/", "https://dashscope.aliyuncs.com/")):
+            kw["extra_body"] = {"enable_thinking": False}
         if max_retries is not None:
             client = client.with_options(timeout=timeout, max_retries=max_retries)
         if tools:

@@ -42,3 +42,44 @@ class LocalVoiceTest(unittest.TestCase):
         v._cosy_tts.render.side_effect = RuntimeError("test")
         v._speak_cosyvoice("你好", {}, None, 0)
         self.assertEqual(proc.Popen.call_args.args[0][:3], ["say", "-v", "Tingting"])
+
+    def test_next_phrase_is_rendered_after_first_starts(self):
+        v = self.voice
+        text = "今天天气挺好的，我们一起出去走走怎么样？"
+        events = []
+        def render(part, **params):
+            events.append((part, params["tone"]))
+            return np.ones(500), 24000
+        v._cosy_tts.render.side_effect = render
+        v.sd.play.side_effect = lambda *args: events.append("play")
+        v._speak_cosyvoice(text, {"tone": "happy"}, None, 0)
+        self.assertEqual(events, [("今天天气挺好的，", "happy"), "play",
+                                  ("我们一起出去走走怎么样？", "happy"), "play"])
+
+    def test_interrupt_after_first_phrase(self):
+        v = self.voice
+        v._cosy_tts.render.return_value = np.ones(500), 24000
+        def interrupt(*args):
+            v._tts_token += 1
+        v.sd.play.side_effect = interrupt
+        v._speak_cosyvoice("今天天气挺好的，我们一起出去走走怎么样？", {}, None, 0)
+        v._cosy_tts.render.assert_called_once()
+        v.sd.play.assert_called_once()
+
+    def test_cache_separates_tones_and_reapplies_energy(self):
+        from collections import OrderedDict
+        from voice.tts_mac import TTS
+        tts = TTS.__new__(TTS)
+        tts._short_audio = OrderedDict()
+        tts._mps_cache = None
+        tts._timbre = "custom"
+        tts.model = Mock(sample_rate=24000)
+        audio = Mock()
+        audio.squeeze.return_value.cpu.return_value.numpy.return_value = np.array([.2, -.2])
+        tts._inference = Mock(return_value=[{"tts_speech": audio}])
+        normal, _ = tts.render("在呢。")
+        quiet, _ = tts.render("在呢。", energy=.8)
+        np.testing.assert_allclose(quiet, normal * .8)
+        tts._inference.assert_called_once()
+        tts.render("在呢。", tone="happy")
+        self.assertEqual(tts._inference.call_count, 2)

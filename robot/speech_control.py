@@ -15,6 +15,9 @@ from pathlib import Path
 import numpy as np
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+from reply_stream import opening
+from speech_context import correct_transcript
+from hearing import SpeechGate, frames, load_asr
 from motion import Motion
 from decision import describe
 
@@ -32,7 +35,7 @@ from wake import (  # noqa: E402
     is_noise_transcript,
 )
 
-_ALLOWED_WHISPER_MODELS = frozenset({"base", "small", "medium"})
+
 
 WORDS = ("你能听见我说话吗", "现在向左转", "往前走一下，让我看看", "刚才你做了什么")
 # Neutral prompt avoids biasing Whisper to hallucinate wake words during background noise.
@@ -72,24 +75,13 @@ def compute_say_rate(prosody: dict | None) -> int:
 
 
 class Brain:
-    """Owns the single Whisper ASR instance and persistent isolated DigitalHuman mind."""
+    """Owns the single ASR instance and persistent isolated DigitalHuman mind."""
 
     def __init__(self, db_path: str | Path | None = None):
         import torch
-        import whisper
-
         torch.set_num_threads(4)
-        model_name = (
-            os.getenv("WALLE_WHISPER_MODEL")
-            or os.getenv("WALL_E_WHISPER_MODEL")
-            or "base"
-        ).strip().lower()
-        if model_name not in _ALLOWED_WHISPER_MODELS:
-            model_name = "base"
-        self.asr_model_name = model_name
-        self.asr = whisper.load_model(
-            model_name, device="cpu", download_root=str(ROOT / "models/whisper")
-        )
+        self.asr_model_name, self.asr = load_asr()
+        print(f"Robot ASR: {self.asr_model_name}", flush=True)
         self.mind = create_mind(db_path=db_path)
         self.conversation = Conversation(
             self.mind, start_background=True, owns_store=True
@@ -101,17 +93,20 @@ class Brain:
         if len(audio) < 4000 or np.max(np.abs(audio)) < 0.012 or np.std(audio) < 0.002:
             return "", "reject"
         with self._asr_lock:
-            result = self.asr.transcribe(
-                audio,
-                language="zh",
-                fp16=False,
-                temperature=0,
-                condition_on_previous_text=False,
-                compression_ratio_threshold=2.2,
-                logprob_threshold=-0.8,
-                no_speech_threshold=0.6,
-                initial_prompt=NEUTRAL_PROMPT,
-            )
+            if self.asr_model_name == "sensevoice":
+                result = self.asr.transcribe(audio)
+            else:
+                result = self.asr.transcribe(
+                    audio,
+                    language="zh",
+                    fp16=False,
+                    temperature=0,
+                    condition_on_previous_text=False,
+                    compression_ratio_threshold=2.2,
+                    logprob_threshold=-0.8,
+                    no_speech_threshold=0.6,
+                    initial_prompt=NEUTRAL_PROMPT,
+                )
         raw_text = (result.get("text") or "").strip()
         if not raw_text:
             return "", "reject"
@@ -182,6 +177,22 @@ def sample(word: str):
         return audio
 
 
+def speech_phrases(text):
+    """Match the streamed prefix, then group the rest by natural pauses."""
+    parts = []
+    first = opening(text)
+    if first and first != text:
+        parts.append(first)
+    start = len(first) if parts else 0
+    for end, char in enumerate(text[start:], start+1):
+        if len(text) - start <= 16 or len(text) - end < 5:
+            break
+        if char in "。！？；，" and end - start >= (7 if not parts else 10):
+            parts.append(text[start:end])
+            start = end
+    return parts + [text[start:]]
+
+
 class Voice:
     """Asynchronous voice & mind controller keeping full backward compatibility."""
 
@@ -198,7 +209,7 @@ class Voice:
         self.stream = None
         self.pending = None
         self.demo = []
-        self.status = "Loading Whisper + Xiaoxing"
+        self.status = "Loading ASR + Xiaoxing"
         self.until = 0.0
         self.motion = None
         self.previous = None
@@ -231,6 +242,7 @@ class Voice:
 
         # Continuous mic stream & lightweight VAD ring buffer
         self._bg_stream = None
+        self._gate = None
         self._bg_rate = 16000
         self._bg_buf = deque()
         self._bg_lock = threading.Lock()
@@ -239,7 +251,7 @@ class Voice:
         self._utt_overlapped = False
         self._utt_spoken = ""
         self._in_speech = False
-        self._utt_start = 0.0
+        self._utt_elapsed = 0.0
         self._utt_last_loud = 0.0
         self._bg_retry_at = 0.0
 
@@ -256,6 +268,23 @@ class Voice:
         self._cosy_lock = threading.Lock()
         self._tts_play_lock = threading.Lock()
         self._tts_token = 0
+        if self._use_cosyvoice and initial_mode != "off" and os.getenv("WALLE_PRELOAD", "1") != "0":
+            threading.Thread(target=self._preload_voice, name="walle-tts-warm", daemon=True).start()
+
+    def _load_voice(self):
+        # Caller holds _cosy_lock, including when first reply races warm-up.
+        if self._cosy_tts is None:
+            from voice.tts_mac import TTS, model_ready
+            if not model_ready():
+                raise RuntimeError("CosyVoice model missing")
+            self._cosy_tts = TTS(robot=True)
+
+    def _preload_voice(self):
+        try:
+            with self._cosy_lock:
+                self._load_voice()
+        except Exception as exc:
+            print(f"[CosyVoice preload] {exc}", flush=True)
 
     # ------------------------------------------------ internal safe getters
     def _ensure_wake(self) -> WakeSession:
@@ -349,60 +378,79 @@ class Voice:
         except OSError:
             self.status = "Speech output unavailable"
 
-    def _speak_cosyvoice(self, text: str, prosody: dict, epoch: int | None, token: int) -> None:
-        play_lock = getattr(self, "_tts_play_lock", None)
-        try:
+    def _preview_phrase(self, phrase, prosody, epoch):
+        # Warm the same tone-specific raw audio cache used by validated playback.
+        # Never call speak(), interrupt playback, or dispatch actions from the stream.
+        def prepare():
             with self._cosy_lock:
-                if self._cosy_tts is None:
-                    from voice.tts_mac import TTS, model_ready
+                if epoch != self._epoch_now() or self._cosy_tts is None:
+                    return
+                try:
+                    self._render_phrase(phrase, prosody)
+                except Exception as exc:
+                    print(f"[TTS preview skipped] {type(exc).__name__}", flush=True)
+        threading.Thread(target=prepare, name="walle-preview", daemon=True).start()
 
-                    if not model_ready():
-                        raise RuntimeError("CosyVoice model missing")
-                    self._cosy_tts = TTS()
-                # 同一模型串行合成，等待期间已被打断的回复直接跳过。
-                if token != self._tts_token:
-                    return
-                if epoch is not None and self._conv() is not None and epoch != self._epoch_now():
-                    return
-                audio, sr = self._cosy_tts.render(
-                    text, rate=prosody.get("rate", 1.0),
-                    pitch=prosody.get("pitch", 1.0),
-                    energy=prosody.get("energy", 1.0),
-                    tone=prosody.get("tone", "neutral"),
-                )
-            padding = np.zeros(int(sr * 0.3), dtype="float32")
-            audio = np.concatenate([audio, padding])
+    def _render_phrase(self, text, prosody):
+        return self._cosy_tts.render(
+            text, rate=prosody.get("rate", 1.0), pitch=prosody.get("pitch", 1.0),
+            energy=prosody.get("energy", 1.0), tone=prosody.get("tone", "neutral"),
+        )
 
-            def _start_play():
-                if token != self._tts_token:
-                    return False
-                if epoch is not None and self._conv() is not None and epoch != self._epoch_now():
-                    return False
-                self.playing = True
-                self.sd.play(audio, sr)
-                return True
+    def _speak_cosyvoice(self, text: str, prosody: dict, epoch: int | None, token: int) -> None:
+        start = time.monotonic()
+        started = False
 
-            if play_lock is not None:
-                with play_lock:
-                    started = _start_play()
-            else:
-                started = _start_play()
-            if not started:
-                return
-            while True:
-                if token != self._tts_token:
+        def current():
+            return token == self._tts_token and (
+                epoch is None or self._conv() is None or epoch == self._epoch_now()
+            )
+
+        def wait_for_playback():
+            while current():
+                stream = self.sd.get_stream()
+                if stream is None or not stream.active:
+                    return True
+                time.sleep(0.015)
+            with self._tts_play_lock:
+                if token == self._tts_token:
+                    self.sd.stop()
+            return False
+
+        try:
+            parts = speech_phrases(text)
+            for index, part in enumerate(parts):
+                with self._cosy_lock:
+                    if not current():
+                        return
+                    self._load_voice()
+                    if not current():
+                        return
+                    audio, sr = self._render_phrase(part, prosody)
+                # Generate the next phrase during playback, never overlap speech.
+                if started and not wait_for_playback():
                     return
-                if epoch is not None and self._conv() is not None and epoch != self._epoch_now():
-                    try:
-                        self.sd.stop()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return
-                st = self.sd.get_stream()
-                if st is None or not st.active:
-                    break
-                time.sleep(0.05)
+                if not started:
+                    # Trim at most 300 ms of initial silence; leave quiet speech and breaths.
+                    voiced = np.flatnonzero(np.abs(audio[:int(sr * .35)]) > .001)
+                    if voiced.size:
+                        audio = audio[max(0, voiced[0] - int(sr * .05)):]
+                if index == len(parts) - 1:
+                    audio = np.pad(audio, (0, int(sr * 0.3)))
+                with self._tts_play_lock:
+                    if not current():
+                        return
+                    self.playing = True
+                    self.sd.play(audio, sr)
+                    if not started:
+                        print(f"[TTS → play] {time.monotonic() - start:.3f}s", flush=True)
+                    started = True
+            wait_for_playback()
         except Exception as exc:  # noqa: BLE001
+            if started:
+                print(f"[CosyVoice interrupted] {exc}", flush=True)
+                wait_for_playback()
+                return
             print(f"[CosyVoice fallback -> say] {type(exc).__name__}: {exc}", flush=True)
             if token == self._tts_token and (
                 epoch is None or self._conv() is None or epoch == self._epoch_now()
@@ -468,7 +516,12 @@ class Voice:
 
     def _init_brain(self, db_path: str | Path | None = None):
         b = Brain(db_path)
-        conv = getattr(b, "conv", None)
+        conv = getattr(b, "conversation", None)
+        if conv is not None and conv.llm.configured():
+            try:
+                conv.llm.prepare_client(timeout=15)
+            except Exception as exc:
+                print(f"[LLM client preload] {type(exc).__name__}", flush=True)
         if conv is not None:
             conv.state_provider = self.live_state
         return b
@@ -549,6 +602,8 @@ class Voice:
                 self._bg_buf.clear()
         if hasattr(self, "_preroll"):
             self._preroll.clear()
+        if getattr(self, "_gate", None) is not None:
+            self._gate.reset()
         self._reset_utt()
         if request_stop:
             self._stop_requested = True
@@ -638,7 +693,7 @@ class Voice:
         self._utt_overlapped = False
         self._utt_spoken = ""
         self._in_speech = False
-        self._utt_start = 0.0
+        self._utt_elapsed = 0.0
         self._utt_last_loud = 0.0
 
     def _ensure_bg_stream(self) -> None:
@@ -654,6 +709,9 @@ class Voice:
             device = self._find_input_device()
             info = self.sd.query_devices(device, kind="input")
             rate = int(info["default_samplerate"])
+            if getattr(self, "_gate", None) is None:
+                self._gate = SpeechGate()
+                print("Robot VAD:", "silero" if self._gate.model is not None else "energy", flush=True)
             buf = self._bg_buf
             lock = self._bg_lock
 
@@ -667,6 +725,7 @@ class Voice:
             stream = self.sd.InputStream(
                 device=device,
                 samplerate=rate,
+                blocksize=int(rate * 0.032),
                 channels=1,
                 dtype="float32",
                 callback=_cb,
@@ -699,6 +758,8 @@ class Voice:
                 self._bg_buf.clear()
         if hasattr(self, "_preroll"):
             self._preroll.clear()
+        if getattr(self, "_gate", None) is not None:
+            self._gate.reset()
         self._reset_utt()
 
     def _drain_bg_vad(self, now: float) -> None:
@@ -712,24 +773,25 @@ class Voice:
 
         speaking = self.is_speaking()
         in_echo_tail = speaking or (now - getattr(self, "_spoke_end_t", 0.0) < 2.0)
-        # Higher energy gate while TTS is playing reduces self-echo false triggers.
-        rms_thresh = 0.011 if speaking else 0.0045
-        silence_limit = 0.70 if speaking else 0.78
-
-        for chunk in items:
-            rms = float(np.std(chunk))
-            if rms >= rms_thresh:
+        # Use audio time even when several callbacks arrive in one simulation tick.
+        silence_limit = 0.512 if self._gate.model is not None else 0.90
+        if speaking or self.motion is not None:
+            silence_limit = 0.48
+        for chunk in frames(items, self._bg_rate):
+            self._utt_elapsed += 0.032
+            if self._gate.active(chunk, speaking, self._in_speech):
                 if not self._in_speech:
                     self._in_speech = True
-                    self._utt_start = now
+                    self._utt_elapsed = 0.0
                     self._utt_chunks = list(self._preroll)
+                    self._preroll.clear()
                     self._utt_overlapped = in_echo_tail
                     self._utt_spoken = getattr(self, "_last_spoken", "") if in_echo_tail else ""
                 elif in_echo_tail:
                     self._utt_overlapped = True
                     if getattr(self, "_last_spoken", ""):
                         self._utt_spoken = self._last_spoken
-                self._utt_last_loud = now
+                self._utt_last_loud = self._utt_elapsed
                 self._utt_chunks.append(chunk)
             elif self._in_speech:
                 self._utt_chunks.append(chunk)
@@ -740,7 +802,7 @@ class Voice:
             else:
                 self._preroll.append(chunk)
 
-            if self._in_speech and (now - self._utt_last_loud >= silence_limit or now - self._utt_start >= 10.0):
+            if self._in_speech and (self._utt_elapsed - self._utt_last_loud >= silence_limit or self._utt_elapsed >= 20.0):
                 audio = np.concatenate(self._utt_chunks) if self._utt_chunks else np.zeros(0)
                 meta = {
                     "spoken": self._utt_spoken or (getattr(self, "_last_spoken", "") if in_echo_tail else ""),
@@ -749,8 +811,8 @@ class Voice:
                     "last_spoke_end_t": getattr(self, "_spoke_end_t", 0.0),
                 }
                 self._reset_utt()
-                if len(audio) >= self._bg_rate * 0.25:
-                    self._submit_audio(audio, self._bg_rate, manual=False, meta=meta)
+                if len(audio) >= 16000 * 0.25:
+                    self._submit_audio(audio, 16000, manual=False, meta=meta)
 
     def press(self, auto: bool = False) -> None:
         """Manual V press (push-to-talk / tap-to-talk) interrupts current task."""
@@ -822,7 +884,7 @@ class Voice:
         if asr_q is None:
             asr_q = deque()
             self._asr_queue = asr_q
-        # Bound queue depth to avoid unbounded Whisper backlog while preserving latest/manual inputs.
+        # Bound queue depth to avoid unbounded ASR backlog while preserving latest/manual inputs.
         while len(asr_q) >= 4:
             old_fut, *_ = asr_q.popleft()
             old_fut.cancel()
@@ -850,6 +912,8 @@ class Voice:
         brain = self.brain.result()
         ep = self._bump_epoch()
         st = brain.begin_turn(text, epoch=ep)
+        if self._use_cosyvoice and os.getenv("WALLE_STREAM", "1") != "0":
+            st["voice_preview"] = self._preview_phrase
         self._brain_epoch = ep
         self._brain_expires = now + 24.0
         prev = self.previous
@@ -878,7 +942,7 @@ class Voice:
             self.speak("好，停下了。", epoch=self._epoch_now())
             self.status = "STOPPED (voice)"
             return
-        # Guard emotion & memory from low-confidence Whisper garble.
+        # Guard emotion & memory from low-confidence ASR garble.
         if quality in ("reject", "uncertain") and not manual:
             print(f"[ASR {quality}] {text}", flush=True)
             return
@@ -935,7 +999,11 @@ class Voice:
         if self._brain_future is not None:
             self._brain_future.cancel()
             self._brain_future = None
-        self._dispatch_turn(ev.text, now)
+        conv = self._conv()
+        text = correct_transcript(ev.text, conv.turns) if conv is not None else ev.text
+        if text != ev.text:
+            print(f"[ASR corrected] {text}", flush=True)
+        self._dispatch_turn(text, now)
 
     # ------------------------------------------------ main poll (GLFW thread)
     def _poll_legacy_pending(self, now: float):

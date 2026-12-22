@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -20,8 +21,10 @@ from dh.llm_bridge import (
 )
 from web.llm_client import LLMClient
 
+from reply_stream import consume
 from decision import SYSTEM_PROMPT, decide, validate
 from wake import is_control_intent
+from speech_context import conversational_question, local_reply
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB_PATH = ROOT / "data" / "walle_sim" / "walle_sim.db"
@@ -303,17 +306,24 @@ class Conversation:
             pass
 
     # ------------------------------------------------ LLM transport
-    def chat(self, system_prompt: str, user_text: str, timeout: float = 15, temperature: float = 0.1) -> str:
-        result = self.llm.chat_raw(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_text},
-            ],
-            timeout=min(timeout, 18),
-            temperature=temperature,
-            max_tokens=3000,
-            max_retries=0,
-        )
+    def chat(self, system_prompt: str, user_text: str, timeout: float = 15, temperature: float = 0.1,
+             *, preview=None, current=None, quick=False) -> str:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+        options = dict(timeout=min(timeout, 18), temperature=temperature,
+                       max_tokens=3000, max_retries=0)
+        if preview is not None:
+            try:
+                stream = self.llm.chat_raw(messages, stream=True, quick_voice=quick, **options)
+            except Exception as exc:
+                # Only retry a rejected option, never a partially generated response.
+                if getattr(exc, "status_code", None) not in (400, 422):
+                    raise
+            else:
+                return consume(stream, preview, current, timeout)
+        result = self.llm.chat_raw(messages, **options)
         choice = result.choices[0]
         if choice.finish_reason != "stop" or not choice.message.content:
             raise ValueError("Incomplete model reply")
@@ -352,16 +362,37 @@ class Conversation:
 
     def _make_adapter(self, previous: tuple[str, float] | None = None) -> dict[str, Any]:
         def build_prompt(dh: DigitalHuman, st: dict[str, Any]) -> dict[str, Any]:
+            quick = local_reply(st["text"])
+            if quick:
+                return {"quick": quick}
             context = self._build_embodied_context(dh, st)
             return {"context": context, "previous": previous}
 
         def generate(dh: DigitalHuman, st: dict[str, Any]) -> tuple[str, list[tuple[str, float]]]:
             meta = st.get("prompt") or {}
+            if isinstance(meta, dict) and meta.get("quick"):
+                return meta["quick"], []
             context = meta.get("context", "") if isinstance(meta, dict) else ""
             prev = meta.get("previous", previous) if isinstance(meta, dict) else previous
             # Reuse decision.decide() so SYSTEM_PROMPT + validate() stay the single contract.
             chat_fn = st["llm_chat"]
             if getattr(chat_fn, "_walle_raw", False):
+                preview = st.get("voice_preview")
+                if preview is not None:
+                    ep = st["epoch"]
+                    def on_phrase(phrase):
+                        # Speech starts with the mood after appraisal. Hearing our
+                        # own reply in finish() affects the next turn, not this one.
+                        st["speech_snapshot"] = self.current_prosody()
+                        preview(phrase, st["speech_snapshot"], ep)
+
+                    quick = (not st.get("is_control") and conversational_question(st["text"])
+                             and os.getenv("WALLE_QUICK_CHAT", "1") != "0")
+
+                    def chat_fn(system, user, **kwargs):
+                        return self.chat(system, user, **kwargs, quick=quick,
+                                         preview=on_phrase,
+                                         current=lambda: self.epoch_now() == ep)
                 return decide(chat_fn, st["text"], context, prev)
             payload = {
                 "context": str(context or ""),
@@ -374,6 +405,7 @@ class Conversation:
 
         return {
             "is_control": is_control_intent,
+            "skip_question_parser": conversational_question,
             "skip_remote_appraisal": not self.remote_appraisal,
             "build_prompt": build_prompt,
             "generate": generate,
@@ -444,6 +476,8 @@ class Conversation:
         reply = out.get("reply") or ""
         steps = tuple(out.get("actions") or ())
         prosody = dict(out.get("prosody") or {})
+        if not dropped and not err and resume and resume.get("speech_snapshot"):
+            prosody = dict(resume["speech_snapshot"])
         mood = dict(out.get("mood") or {})
         res = TurnResult(
             epoch=ep,

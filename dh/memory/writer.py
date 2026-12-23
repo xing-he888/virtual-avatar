@@ -72,6 +72,7 @@ class Writer:
     def __init__(self, store, alias=None, embed_fn=None, event_window=800.0,
                  clock=lambda: 0.0):
         self.store = store
+        self.on_retract_obs = None
         self.ex = Extractor(alias)
         self.embed_fn = embed_fn or hash_embed
         # 向量来源标识：写进 vec.model。换了模型必须整表重算——
@@ -239,11 +240,13 @@ class Writer:
         out = []
         for other in extract.REL_CONFLICT.get(rel_word, ()):
             rows = self.store.con.execute(
-                "SELECT fact_id FROM fact WHERE entity=? AND predicate=? "
+                "SELECT fact_id,src_obs FROM fact WHERE entity=? AND predicate=? "
                 "AND value=? AND status='active'",
                 (frm, "关系." + other, to)).fetchall()
             for r in rows:
                 if self.store.retract_fact(r["fact_id"], t):
+                    if self.on_retract_obs:
+                        self.on_retract_obs(r["src_obs"], t)
                     out.append((other, to))
         return out
 
@@ -377,13 +380,15 @@ class Writer:
         **不按 src_obs 全量连坐**：一句原话派生多条事实时用户通常只撤
         其中一条（连坐是句级作废形态的事，见 retract_by_utterance）。"""
         rows = self.store.con.execute(
-            "SELECT f.fact_id, f.entity, f.predicate, f.value FROM fact f "
+            "SELECT f.fact_id, f.entity, f.predicate, f.value, f.src_obs FROM fact f "
             "JOIN obs o ON o.obs_id=f.src_obs WHERE f.status='active' "
             "AND o.source=? AND (f.predicate=? OR f.value=?)",
             (speaker, "关系." + term, term)).fetchall()
         out = []
         for r in rows:
             if self.store.retract_fact(r["fact_id"], t):
+                if self.on_retract_obs:
+                    self.on_retract_obs(r["src_obs"], t)
                 out.append(dict(fact_id=r["fact_id"], entity=r["entity"],
                                 predicate=r["predicate"], value=r["value"]))
         return out
@@ -391,12 +396,15 @@ class Writer:
     def _retract_facts_of_obs(self, obs_id, t):
         from .associations import withdraw
         out = withdraw(self.store.con, obs_id)
+        removed = self.on_retract_obs and self.on_retract_obs(obs_id, t)
         for r in self.store.con.execute(
                 "SELECT fact_id, entity, predicate, value FROM fact "
                 "WHERE src_obs=? AND status='active'", (obs_id,)).fetchall():
             if self.store.retract_fact(r["fact_id"], t):
                 out.append(dict(fact_id=r["fact_id"], entity=r["entity"],
                                 predicate=r["predicate"], value=r["value"]))
+        if removed and not out:
+            out.append(dict(entity="用户", predicate="情景", value="", obs_id=obs_id))
         return out
 
     def retract_by_utterance(self, speaker, quote, t, exclude_id=None):

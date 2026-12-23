@@ -467,6 +467,10 @@ class DynamicMemoryV2:
         ][:4]
         ctx_tag = str(data.get("context_tag") or "").strip()[:16]
         with self._lock:
+            # 模型返回前用户可能已撤回该情景。
+            if not self.con.execute(
+                    "SELECT 1 FROM episodes WHERE ep_id=? AND status='active'", (ep_id,)).fetchone():
+                return
             ep_node = f"ep:{ep_id}"
             if ctx_tag:
                 self.con.execute(
@@ -598,12 +602,13 @@ class DynamicMemoryV2:
 
     # ------------------------------------------------------------------ 写入与动态连边
     def ingest_turn(self, text, t=None, speaker="用户", valence=None, arousal=None,
-                    context_tag="", extract_override=None):
+                    context_tag="", extract_override=None, force_boundary=False):
         """写入一轮原话，执行认知边界切块、SLIMM 惊讶度评估、NMPH 连边与回溯增强（线程安全）。"""
         with self._lock:
             out = self._ingest_turn_locked(
                 text, t=t, speaker=speaker, valence=valence, arousal=arousal,
                 context_tag=context_tag, extract_override=extract_override,
+                force_boundary=force_boundary,
             )
         # 若开启了后台异步 LLM 精修线程，非阻塞入队（零在线延迟）
         if out.get("ep_id") and self._refine_thread is not None and self._refine_thread.is_alive():
@@ -614,7 +619,7 @@ class DynamicMemoryV2:
         return out
 
     def _ingest_turn_locked(self, text, t=None, speaker="用户", valence=None, arousal=None,
-                            context_tag="", extract_override=None):
+                            context_tag="", extract_override=None, force_boundary=False):
         t = float(time.time() if t is None else t)
         vec = self._embed(text)
         ext = dict(extract_override) if extract_override else self.extractor_fn(text)
@@ -649,7 +654,7 @@ class DynamicMemoryV2:
 
         # 2. 认知边界检测（时间空隙 > 30min 或 语义跳变 < 0.48 或 情绪/情境反转）
         is_boundary = True
-        if self._last_ep_id is not None and self._last_turn_t is not None:
+        if not force_boundary and self._last_ep_id is not None and self._last_turn_t is not None:
             dt = t - self._last_turn_t
             last_vec = self._ep_vecs.get(self._last_ep_id)
             sim_last = _cos(vec, last_vec) if last_vec is not None else 0.0
@@ -857,6 +862,51 @@ class DynamicMemoryV2:
             self._add_bi_link(na, nb, polarity=-1, rel_type="diff", weight=0.90, t=t)
             self.con.commit()
             return True
+
+    def retract_by_text(self, snippet, t, *, source_t=None):
+        """按原话片段撤回活跃情景。已知来源时只匹配该时刻的完整原话。"""
+        if not snippet or not snippet.strip():
+            return 0
+        with self._lock, self.con:
+            if source_t is None:
+                match, args = "instr(u.text, ?) > 0", (snippet,)
+            else:
+                match, args = "u.t=? AND u.text=?", (source_t, snippet)
+            # 摘要可能截断，回查不可变原话。一个情景可能合并了多轮。
+            ids = [r[0] for r in self.con.execute(
+                "SELECT DISTINCT e.ep_id FROM episodes e "
+                "JOIN json_each(e.source_turn_ids) j JOIN turns u ON u.turn_id=j.value "
+                "WHERE e.status='active' AND " + match, args)]
+            if not ids:
+                return 0
+            for eid in ids:
+                self.con.execute(
+                    "UPDATE episodes SET status='corrected', truth_conf=0.08, last_recalled_t=? "
+                    "WHERE ep_id=?", (t, eid))
+                node = f"ep:{eid}"
+                edges = self.con.execute(
+                    "SELECT link_id,src_id FROM links WHERE (src_id=? OR dst_id=?) "
+                    "AND polarity=1 AND valid_to IS NULL", (node, node)).fetchall()
+                for lid, src in edges:
+                    self.con.execute("UPDATE links SET valid_to=? WHERE link_id=?", (t, lid))
+                    self.con.execute("DELETE FROM pending_links WHERE link_id=?", (lid,))
+                    self._adj.pop(src, None)
+                if self._last_ep_id == eid:
+                    self._last_ep_id = None
+                    self._last_turn_t = None
+            # 图式也可能引用旧证据。先下线，睡眠巩固时按剩余证据重建。
+            removed = set(ids)
+            for row in self.con.execute(
+                    "SELECT topic,support_ep_ids,counter_ep_ids FROM schemas WHERE valid_to IS NULL"
+            ).fetchall():
+                topic, support, counter = row
+                if removed.intersection(json.loads(support) + json.loads(counter)):
+                    self.con.execute("UPDATE schemas SET valid_to=? WHERE topic=?", (t, topic))
+                    self.con.execute(
+                        "INSERT OR IGNORE INTO dirty_topics(node) "
+                        "SELECT 'con:'||con_id FROM concepts WHERE name=?", (topic,))
+            self._bump_graph_version()
+            return len(ids)
 
     def mark_misunderstanding(self, ep_id, t):
         """标记为已证实的误会：真实度骤降，但保留高重要性/难忘度（线程安全）。"""

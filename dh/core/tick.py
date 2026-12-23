@@ -130,6 +130,7 @@ class DigitalHuman:
                            else os.path.splitext(sp)[0] + "_v2.db")
                 self.memory_v2 = DynamicMemoryV2(v2_path, embed_fn=embed_fn)
                 self.memory_v2_gate = ExpressionGate(engine=self.memory_v2)
+                self.writer.on_retract_obs = self.retract_v2_obs
             except Exception as exc:          # noqa: BLE001  降级不挡启动
                 print("[memory_v2] 初始化失败（降级旧记忆）：%s" % exc, flush=True)
                 self.memory_v2 = None
@@ -200,7 +201,19 @@ class DigitalHuman:
                  slow=self.affect.slow.as_array().tolist(), mode=self.affect.last_mode)))
 
     # ------------------------------------------------ 对外入口
-    def hear(self, text, speaker="用户", t=None, valence=None):
+    def retract_v2_obs(self, obs_id, t):
+        """用原话和时间定位来源，避免短值误伤其他人或后来的同文记录。"""
+        if self.memory_v2 is None:
+            return 0
+        row = self.store.obs_row(obs_id)
+        if row and row["channel"] == "correct":
+            original = self.store.get_meta(f"correction_source:{obs_id}")
+            row = self.store.obs_row(int(original)) if original else None
+        if not row:
+            return 0
+        return self.memory_v2.retract_by_text(row["payload"], t, source_t=row["t"])
+
+    def hear(self, text, speaker="用户", t=None, valence=None, *, correction=False):
         """有人说了句话。跑一轮完整 tick（第 5 步多半是「什么都不做」）。"""
         t = time.time() if t is None else float(t)
         self.t = max(self.t, t)
@@ -228,8 +241,9 @@ class DigitalHuman:
         if self.memory_v2 is not None:
             try:
                 if speaker in ("用户", "我"):
+                    # 改口单独成段，防止撤旧时连新值一起封存。
                     self.memory_v2.ingest_turn(
-                        text, t=t, speaker=speaker,
+                        text, t=t, speaker=speaker, force_boundary=correction,
                         valence=valence if abs(float(valence)) > 1e-9 else None,
                     )
                 elif speaker == "小星" and self.memory_v2_gate is not None:

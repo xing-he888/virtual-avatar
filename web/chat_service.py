@@ -674,6 +674,8 @@ class ChatServer:
         if self._CONFIRM_RE.fullmatch(body):
             out = self.dh.store.challenge_resolve(True, new_id=target.get("new"))
             if out:
+                old = self.dh.store.fact_row(target["old"])
+                self.dh.retract_v2_obs(old["src_obs"], time.time())
                 return dict(role="xiaoxing",
                             text="好，改了：%s的%s是%s。" % (out["entity"],
                                  out["predicate"], out["new"]),
@@ -685,6 +687,9 @@ class ChatServer:
         # 否认：同样整句匹配——「不改脾气」这种转述句里的字面命中把它误判过
         if self._DENY_RE.fullmatch(body):
             out = self.dh.store.challenge_resolve(False, new_id=target.get("new"))
+            if out:
+                rejected = self.dh.store.fact_row(target["new"])
+                self.dh.retract_v2_obs(rejected["src_obs"], time.time())
             left = len(alive) - 1
             tail = "还有 %d 条待确认，回头一起说。" % left if left else ""
             return dict(role="xiaoxing",
@@ -1075,6 +1080,9 @@ class ChatServer:
                                                     fact["predicate"], val,
                                                     fact["value"]),
                 source="用户", rel=1, seg_bnd=0.0)
+            origins = (hear_out or {}).get("obs_ids") or []
+            if origins:
+                self.dh.store.set_meta(f"correction_source:{cobs}", origins[0])
             nfid, action = self.dh.store.write_fact(
                 fact["entity"], fact["predicate"], val, now_c, cobs,
                 rel=1, conf=0.95, challenge_ok=True)
@@ -1086,6 +1094,8 @@ class ChatServer:
                               % (fact["entity"], fact["predicate"],
                                  fact["value"], val),
                         fact_id=fid, changed=False, doubt=True)
+        if nfid != fid and action != "confirm_old":
+            self.dh.retract_v2_obs(fact["src_obs"], now_c)
         return dict(reply="改好了：%s的%s是%s。原来是%s，已经记成新的了。"
                           % (fact["entity"], fact["predicate"], val,
                              fact["value"]),
@@ -1209,8 +1219,11 @@ class ChatServer:
                              or not self.VOICE_REQ_RE.search(text))
                         and not (dh.qrouter.route(text)
                                  and looks_like_question(text)))
+            correcting = False
             if text:
-                ho_raw = dh.hear(text, speaker="用户", t=t,
+                from dh.extract.rules import detect_retractions
+                correcting = bool(self.CORRECT_LEAD_RE.match(text) or detect_retractions(text))
+                ho_raw = dh.hear(text, speaker="用户", t=t, correction=correcting,
                                  valence=0.0 if will_llm else None)
                 # 效价来源标记当场捕获（审查 P1-2「一句话至多一个效价来源」）：
                 # 随本句 hear 返回值走、进本轮局部变量——插话（LLM 飞行窗口内
@@ -1230,6 +1243,11 @@ class ChatServer:
             # 又说话了、或者进程被杀，前面这句话就随事务一起没了。
             # commit 很便宜（WAL 一次 fsync 级，实测 ~200µs），值得。
             dh.store.commit()
+            if correcting:
+                # 完整改口可能已由 hear 直接取代旧值，动态修正拿到的锚已失效。
+                for old in dh.store.con.execute(
+                        "SELECT src_obs FROM fact WHERE status='superseded' AND valid_to=?", (t,)):
+                    dh.retract_v2_obs(old["src_obs"], t)
             # 正则这次抽得可不可信（与 dh/brain/nodes 同一份判据）：
             # trusted 才跳过 LLM 补记，suspect/empty 都要交给 LLM 纠错
             from dh.brain.nodes import _trust
@@ -1265,10 +1283,12 @@ class ChatServer:
             corr = self._dynamic_correction(text, hear_out)
             # 1.6 本人改口协议（值路有锚时 _dynamic_correction 优先）
             retr = self._retraction_phase1(text, hear_out, t)
-            if retr is not None:
-                retr["obs_id"] = (hear_out or {}).get("obs_id")
         if retr is not None and retr.get("needs_llm"):
             retr = self._retraction_finish(text, retr, t)
+        if retr and retr["out"]["retracted"] and retr["hit"].whole_sentence:
+            # 撤回指令可能复述原句，不能把引文当作一条新的活跃记忆。
+            with dh.store.lock:
+                dh.retract_v2_obs(hear_out["obs_ids"][0], t)
         reply = None        # 撤回锚未落地时没有回话——先置 None，防 UnboundLocal
         if corr is None and retr is not None and retr["out"]["grounded"]:
             reply = self._retraction_reply(retr["out"])
@@ -2433,17 +2453,22 @@ class ChatServer:
                 ent, pred, val, t, obs_id, rel=1, conf=0.95,
                 force_new=True, revive_ok=True)
             changed_key = (ent != old["entity"] or pred != old["predicate"])
-            if changed_key or self.dh.store.is_multi(pred):
+            if changed_key or (fid != fact_id and self.dh.store.is_multi(pred)):
                 self.dh.store.retract_fact(fact_id)   # 修正=换掉这一条
             self.dh.store.commit()
+            if changed_key or val != old["value"]:
+                self.dh.retract_v2_obs(old["src_obs"], t)
             return dict(ok=True, fact_id=fid, changed_key=changed_key)
 
     def forget(self, fact_id):
         """撤回一条记忆（用户语义确认过：撤回不删经历，历史回放仍可还原）。"""
         with self.dh.store.lock:
-            ok = self.dh.store.retract_fact(fact_id)
+            t = time.time()
+            ok = self.dh.store.retract_fact(fact_id, t)
             if ok:
                 self.dh.store.commit()
+                old = self.dh.store.fact_row(fact_id)
+                self.dh.retract_v2_obs(old["src_obs"], t)
             return dict(ok=ok, retracted=bool(ok))
 
     # ------------------------------------------------ 调教台（第五本账）

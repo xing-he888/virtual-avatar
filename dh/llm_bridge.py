@@ -165,9 +165,7 @@ def register_owner_if_intro(dh, text):
 def build_system_prompt(dh, question, ctx=None, parsed=None):
     """系统提示词。ctx 由 dh/context.py 的 collect_context 产出。
 
-    ctx 为 None 时退回老路（自己 collect 一次）——保持向后兼容：
-    网页端和测试还在用 `build_system_prompt(dh, text)`。
-    但走 turn.run() 的路径一律传 ctx，一次对话只召回一次。
+    网页聊天和 turn.run() 复用本轮 ctx。未传 ctx 的调用方在这里检索一次。
     """
     if ctx is None:
         from .context import collect_context

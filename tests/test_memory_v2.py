@@ -55,5 +55,47 @@ def test_memory_v2_integration():
     print("PASS: test_memory_v2_integration")
 
 
+def test_web_mood_feedback():
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from web.chat_service import ChatServer
+    from dh.llm_bridge import build_system_prompt
+
+    with TemporaryDirectory() as tmp:
+        app = ChatServer(store_path=os.path.join(tmp, "chat.db"), idle_seconds=0)
+        dh = app.dh
+        recall = dh.memory_v2.recall
+        feedback = {"delta_p": 0.08, "delta_a": 0.04}
+        states = []
+
+        def recalled(*args, **kwargs):
+            result = recall(*args, **kwargs)
+            result["mood_feedback"] = feedback
+            states.append(dh.affect.state)
+            return result
+
+        def prompt(*args, **kwargs):
+            states.append(dh.affect.state)
+            return build_system_prompt(*args, **kwargs)
+
+        try:
+            with patch.object(app.llm, "configured", return_value=True), \
+                 patch.object(app.llm, "chat", return_value=""), \
+                 patch.object(app, "_late_extract", return_value=None), \
+                 patch.object(app, "_assess_event", return_value=None), \
+                 patch.object(app, "_run_voice_agent", return_value=("好呀。", [])), \
+                 patch.object(dh.memory_v2, "recall", side_effect=recalled) as calls, \
+                 patch("web.chat_service.build_system_prompt", side_effect=prompt):
+                app.on_chat("陪我聊聊下雨天在窗边画画的感觉吧")
+                calls.assert_called_once()
+                before, after = states
+                assert abs(after.p - before.p - 0.08) < 1e-6
+                assert abs(after.a - before.a - 0.04) < 1e-6
+        finally:
+            app.stop()
+    print("PASS: test_web_mood_feedback")
+
+
 if __name__ == "__main__":
+    test_web_mood_feedback()
     test_memory_v2_integration()

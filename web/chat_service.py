@@ -31,6 +31,7 @@ if ROOT not in sys.path:
 
 from dh import DigitalHuman, MemoryStore  # noqa: E402
 from dh import config  # noqa: E402
+from dh.context import collect_context
 from dh.llm_bridge import (apply_appraisal, assess_event, build_system_prompt,
                            llm_route_question, offline_reply,
                            parse_appraisal, register_owner_if_intro, tone_block)  # noqa: E402
@@ -1477,9 +1478,15 @@ class ChatServer:
                     if delta is not None:
                         reaction = dict(p=round(after.p - before.p, 2),
                                         a=round(after.a - before.a, 2))
+                    # reaction 只记录当下事件的冲击，回忆引发的情绪单独叠加。
+                    ctx = collect_context(dh, text)
+                    feedback = (ctx.get("v2_recall") or {}).get("mood_feedback")
+                    if feedback:
+                        dh.apply_v2_mood_feedback(feedback)
+                    if delta is not None or dh.affect.state != after:
                         dh.save_affect()
                         dh.store.commit()
-                    prompt = build_system_prompt(dh, text)
+                    prompt = build_system_prompt(dh, text, ctx=ctx)
                 prompt += self._divergence_note()
                 if resume:
                     prompt += resume

@@ -439,6 +439,8 @@ def main():
     # 第二个参数：空闲多少秒开始心智游移（默认 120，调试/演示可调小）
     idle = int(sys.argv[2]) if len(sys.argv) > 2 else None
     app = ChatServer(idle_seconds=idle)
+    if getattr(app.dh, "memory_v2", None) is not None:
+        app.dh.memory_v2.start_async_refiner()
     httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
     print("小星聊天页：http://127.0.0.1:%d   （Ctrl+C 退出）" % port)
     print("记忆库：data/xiaoxing.db | API Key 配置：web/api_settings.local.json"
@@ -450,6 +452,8 @@ def main():
         pass
     finally:
         app.stop()
+        if getattr(app.dh, "memory_v2", None) is not None:
+            app.dh.memory_v2.close()
         app.dh.store.close()      # 优雅关闭：WAL 合并，重启零丢失
 
 

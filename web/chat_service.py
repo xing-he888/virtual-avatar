@@ -176,6 +176,10 @@ class ChatServer:
         # 放在构造里（异步）：重建 10 万条要几十秒，不能挡启动
         threading.Thread(target=self._sync_index, daemon=True).start()
         self.llm = LLMClient(settings_path)
+        if getattr(self.dh, "memory_v2", None) is not None:
+            # 仅挂载客户端，不在构造期自动拉起后台联网线程（避免离线单测误调 API；
+            # 真实服务启动时由 web/server.py 显式 start_async_refiner）
+            self.dh.memory_v2.llm_client = self.llm
         self.settings_path = settings_path
         self.history = []          # 本页会话的消息（内存里，刷新不丢，重启丢）
         # 内存纪律：history 只写不读（前端显示走 history_data() 从经历层

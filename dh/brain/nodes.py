@@ -264,6 +264,9 @@ def node_affect(dh, st):
         return {}
     llm_bridge.apply_appraisal(dh, st.get("apr"), st["text"],
                                already_sourced=st.get("valence_sourced", False))
+    v2_rec = (st.get("ctx") or {}).get("v2_recall")
+    if v2_rec and hasattr(dh, "apply_v2_mood_feedback"):
+        dh.apply_v2_mood_feedback(v2_rec.get("mood_feedback"))
     if st.get("generate"):
         dh.save_affect()
         dh.store.commit()

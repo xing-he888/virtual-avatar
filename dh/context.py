@@ -203,6 +203,39 @@ def collect_context(dh, question=None, k=None, parsed=None, t_now=None):
                 exclude_entities=set(ents) | {"小星", "我"})
         except Exception:
             ctx["related"] = []
+
+    # ---- D Memory v2 动态情景/概念图 + 前额叶表达克制门控
+    v2 = getattr(dh, "memory_v2", None)
+    v2_gate = getattr(dh, "memory_v2_gate", None)
+    if v2 is not None and v2_gate is not None:
+        try:
+            v2_rec = v2.recall(
+                question, t=t_now, mode="auto",
+                mood_p=mood, mood_a=float(dh.affect.state.a),
+                neuroticism=float(n_trait if n_trait is not None else 0.5),
+            )
+            # 尊重旧关联层的人物隔离与撤回屏蔽：已被 hidden_obs 或 revoked 屏蔽的原话不从 v2 泄漏
+            blocked_texts = set()
+            for hid in ctx.get("hidden_obs") or ():
+                hr = dh.store.obs_row(int(hid))
+                if hr and hr["payload"]:
+                    blocked_texts.add(hr["payload"].strip())
+            for rr in dh.store.con.execute(
+                "SELECT o.payload FROM memory_link m JOIN obs o USING(obs_id) WHERE m.revoked=1"
+            ).fetchall():
+                if rr["payload"]:
+                    blocked_texts.add(rr["payload"].strip())
+            if blocked_texts and v2_rec.get("episodes"):
+                v2_rec["episodes"] = [
+                    e for e in v2_rec["episodes"]
+                    if not any(bt and bt in (e.get("summary") or "") for bt in blocked_texts)
+                ]
+            v2_gated = v2_gate.filter(question, v2_rec, t=t_now, mood_p=mood)
+            ctx["v2_recall"] = v2_rec
+            ctx["v2_gated"] = v2_gated
+            ctx["v2_block"] = v2_gate.format_prompt_block(v2_gated)
+        except Exception:                      # noqa: BLE001  降级不挡主检索
+            ctx["v2_block"] = ""
     return ctx
 
 
@@ -260,6 +293,11 @@ def render_memory_block(dh, ctx):
             else:
                 lines.append("【%s】%s的%s是%s"
                              % (tag, r["entity"], r["predicate"], r["value"]))
+
+    if ctx.get("v2_block"):
+        if lines:
+            lines.append("")
+        lines.append(ctx["v2_block"])
 
     if not lines:
         return "（记忆里还没有相关的事。）"

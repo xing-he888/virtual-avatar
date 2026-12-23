@@ -13,6 +13,7 @@
 无关的心智循环 [DESIGN §0]。
 """
 import json
+import os
 import time
 
 import numpy as np
@@ -118,6 +119,21 @@ class DigitalHuman:
         # 别名词典：LLM 历史发现的新实体加载进正则快路（自学习的持久半边）
         for r in self.store.alias_all():
             self.writer.ex.learn_alias(r["name"], r["canon"])
+        # Memory v2 动态情景/概念图/表达克制门控（视图跟着库走，内存库不落盘）
+        self.memory_v2 = None
+        self.memory_v2_gate = None
+        if getattr(config, "MEMORY_V2_ON", False):
+            try:
+                from ..memory_v2 import DynamicMemoryV2, ExpressionGate
+                sp = getattr(self.store, "path", ":memory:") or ":memory:"
+                v2_path = (":memory:" if sp == ":memory:"
+                           else os.path.splitext(sp)[0] + "_v2.db")
+                self.memory_v2 = DynamicMemoryV2(v2_path, embed_fn=embed_fn)
+                self.memory_v2_gate = ExpressionGate(engine=self.memory_v2)
+            except Exception as exc:          # noqa: BLE001  降级不挡启动
+                print("[memory_v2] 初始化失败（降级旧记忆）：%s" % exc, flush=True)
+                self.memory_v2 = None
+                self.memory_v2_gate = None
         # ⚠ 上面两步都在写库（declare_pred 是 INSERT ... ON CONFLICT），
         # 而本方法的 commit 在前面 qrouter.seed() 之后——收尾必须再提一次。
         # 漏了它，进程一启动就挂着一个未提交的写事务：进程内自带连接照常
@@ -208,7 +224,31 @@ class DigitalHuman:
         rec = self.tick()
         self.affect.last_mode = disposition(self).mode
         rec["valence_sourced"] = sourced
+        # Memory v2 双向挂载：用户原话异步入动态图；小星回话触发实际说出冷却记账
+        if self.memory_v2 is not None:
+            try:
+                if speaker in ("用户", "我"):
+                    self.memory_v2.ingest_turn(
+                        text, t=t, speaker=speaker,
+                        valence=valence if abs(float(valence)) > 1e-9 else None,
+                    )
+                elif speaker == "小星" and self.memory_v2_gate is not None:
+                    self.memory_v2_gate.mark_spoken(text, t=t)
+            except Exception:                 # noqa: BLE001  不阻塞主对话
+                pass
         return rec
+
+    def apply_v2_mood_feedback(self, fb):
+        """触景生情次级情绪脉冲（有界、不计入用户信任/表扬责备账本）。"""
+        if not fb:
+            return
+        cap = float(getattr(config, "MEMORY_V2_MOOD_FB_CAP", 0.12))
+        dp = max(-cap, min(cap, float(fb.get("delta_p") or 0.0)))
+        da = max(-cap, min(cap, float(fb.get("delta_a") or 0.0)))
+        if abs(dp) < 1e-4 and abs(da) < 1e-4:
+            return
+        st = self.affect.state
+        self.affect.state = PAD(st.p + dp, st.a + da, st.d).clipped()
 
     def ask(self, text, t=None, record=True):
         """问它一句话：检索 -> 评估 -> 反应。返回 (Answer, 措辞, 诊断)。
@@ -267,8 +307,14 @@ class DigitalHuman:
         rng = rng or self.rng
         narr = self.offline.consolidate(t)
         wander = self.offline.wander(t, rng)
+        v2_sleep = None
+        if self.memory_v2 is not None:
+            try:
+                v2_sleep = self.memory_v2.sleep_consolidate(t=t)
+            except Exception:                 # noqa: BLE001
+                v2_sleep = None
         self.idle_since = None
-        return dict(narratives=narr, wander=wander)
+        return dict(narratives=narr, wander=wander, memory_v2_sleep=v2_sleep)
 
     # ------------------------------------------------ 七步
     def tick(self, dt_s=1.0):

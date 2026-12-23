@@ -1,73 +1,82 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>识海 · 星云</title>
-<link rel="stylesheet" href="/nebula.css">
-</head>
-<body>
-<canvas id="sea"></canvas>
-
-<div class="hud">
-  <div class="hud-title">
-    <span class="glyph">✦</span>
-    <div>
-      <div class="title">识 海</div>
-      <div class="sub" id="stats">载入中…</div>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <link rel="icon" href="data:," />
+    <title>记忆海 · 小星</title>
+    <link rel="stylesheet" href="/nebula.css" />
+  </head>
+  <body>
+    <div id="sky"></div>
+    <canvas id="sea" aria-label="记忆星图，可拖动旋转、滚轮缩放。按斜杠搜索记忆。"></canvas>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 52 52" aria-hidden="true">
+          <circle cx="26" cy="26" r="17" />
+          <ellipse cx="26" cy="26" rx="26" ry="7" transform="rotate(-32 26 26)" />
+          <path class="fill" d="M26 14Q27 25 36 26Q27 27 26 38Q25 27 16 26Q25 25 26 14" />
+          <circle class="fill" cx="14" cy="13" r="2.2" />
+        </svg>
+        <div>
+          <h1>记忆海</h1>
+          <small>MEMORY OCEAN</small>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="search" class="glass" title="搜索记忆  /" aria-label="搜索记忆">
+          <svg>
+            <circle cx="10" cy="10" r="6.7" />
+            <path d="m15 15 6 6" />
+          </svg>
+        </button>
+        <button id="reload" class="glass" title="刷新记忆" aria-label="刷新记忆">
+          <svg><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6" /></svg>
+        </button>
+        <a id="back" href="/" class="glass"
+          ><svg><path d="M20 12H4m7-7-7 7 7 7" /></svg><span>回到对话</span></a
+        >
+      </div>
+    </header>
+    <div id="find" class="glass" hidden>
+      <input
+        id="query"
+        placeholder="搜索话题、原话或事实"
+        aria-label="搜索话题、原话或事实"
+        autocomplete="off"
+      />
+      <button id="clear" aria-label="关闭搜索">×</button>
+      <div id="results"></div>
     </div>
-  </div>
-  <div class="hud-right">
-    <div class="mood" id="moodLine"></div>
-    <a class="back" id="backToChat" href="/">回到对话</a>
-  </div>
-</div>
-
-<div class="legend" id="legend">
-  <span data-kind="sem"><i class="line sem"></i>同义</span>
-  <span data-kind="turn"><i class="line turn"></i>问答</span>
-  <span data-kind="seq"><i class="line seq"></i>承接</span>
-  <span data-kind="ent"><i class="line ent"></i>同人</span>
-  <span data-kind="hub"><i class="line hub"></i>枢纽</span>
-  <span data-kind="fact"><i class="line fact"></i>事实</span>
-  <span data-kind="mood"><i class="line mood"></i>情绪</span>
-  <span data-kind="core"><i class="line core"></i>人格</span>
-  <span data-kind="dust"><i class="line dust"></i>星尘</span>
-  <span data-kind="wake"><i class="line wake"></i>取代链</span>
-  <span data-kind="dup"><i class="line dup"></i>重复句</span>
-  <span class="sep"></span>
-  <span data-kind="dustNode"><i class="dot dust"></i>元数据</span>
-  <span data-kind="labels"><i class="dot cluster"></i>星团名</span>
-</div>
-
-<div class="controls">
-  <button id="btnTour" type="button">▶ 自动巡航</button>
-  <button id="btnReset" type="button">⌖ 复位</button>
-</div>
-
-<div class="hint">拖动旋转 · 滚轮缩放 · 悬停看原话 · 点星星飞进去 · 点图例可开关</div>
-<div class="tip" id="tip" hidden></div>
-
-<!-- three r152.2 ESM + addons，全本地（web/static/vendor/three152/），不走 CDN。
-     r152 的 examples/jsm 内部写 `from 'three'`，importmap 必须把 'three' 映射到
-     同版本 core，否则会拉到一个独立的 three 实例。 -->
-<script type="importmap">
-{ "imports": {
-    "three": "/vendor/three152/three.module.js",
-    "three/addons/": "/vendor/three152/addons/"
-} }
-</script>
-<script type="module" src="/nebula.js"></script>
-<script>
-// 嵌入在聊天页 iframe 里时，把「回到对话」换成 postMessage 收起面板
-if (window.self !== window.top) {
-  const b = document.getElementById("backToChat");
-  b.textContent = "✕ 收起识海";
-  b.href = "javascript:void 0";
-  b.addEventListener("click", (e) => {
-    e.preventDefault();
-    parent.postMessage("xiaoxing-close-sea", "*");
-  });
-}
-</script>
-</body>
+    <div id="notice" role="status">正在读取记忆…</div>
+    <div id="tip" hidden></div>
+    <div class="summary">
+      <div id="stats"></div>
+      <div class="key"><i></i>关联 <i></i>抑制</div>
+    </div>
+    <nav id="layers" class="glass" aria-label="记忆类型"></nav>
+    <div id="controls" class="glass">
+      <button id="plus" aria-label="放大" title="放大">
+        <svg><path d="M5 12h14M12 5v14" /></svg>
+      </button>
+      <button id="minus" aria-label="缩小" title="缩小">
+        <svg><path d="M5 12h14" /></svg>
+      </button>
+      <button id="home" aria-label="复位" title="复位">
+        <svg>
+          <circle cx="12" cy="12" r="7" />
+          <circle cx="12" cy="12" r="2" />
+          <path d="M12 2v3m0 14v3M2 12h3m14 0h3" />
+        </svg>
+      </button>
+      <button id="tour" aria-label="自动巡航" title="自动巡航" aria-pressed="false">
+        <svg><path d="M7 4v16l13-8Z" /></svg>
+      </button>
+    </div>
+    <aside class="glass" hidden aria-label="记忆详情">
+      <button id="close" aria-label="收起详情">×</button>
+      <div id="detail"></div>
+    </aside>
+    <script type="module" src="/nebula.js"></script>
+  </body>
 </html>

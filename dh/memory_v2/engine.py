@@ -1025,7 +1025,8 @@ class DynamicMemoryV2:
         decayed_int = intensity * math.pow(2.0, -age / hl)
         return v * (decayed_int / max(intensity, 1e-6)), decayed_int
 
-    def retrievability(self, ep_row, t):
+    @staticmethod
+    def retrievability(ep_row, t):
         """可提取性（区别于 truth_conf 和 stability）：随年龄衰减，RIF 竞争压制随时间指数恢复。"""
         age_days = max(0.0, (t - float(ep_row["last_recalled_t"])) / DAY)
         stab = max(0.15, float(ep_row["stability"]))

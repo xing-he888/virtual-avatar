@@ -1,88 +1,404 @@
-html, body { margin: 0; height: 100%; overflow: hidden; background: #05060e; }
+:root {
+  color-scheme: dark;
+  --pad: clamp(18px, 3.4vw, 58px);
+  --muted: #a6bcd3;
+  --rim: rgba(189, 218, 247, 0.19);
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
 body {
-  font: 13px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
-  color: #cfd3ea; user-select: none;
+  margin: 0;
+  background: #030711;
+  color: #f2f6ff;
+  font:
+    14px -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    sans-serif;
+  overflow: hidden;
 }
-#sea { position: fixed; inset: 0; display: block; cursor: grab; }
-#sea:active { cursor: grabbing; }
-
-.hud {
-  position: fixed; top: 0; left: 0; right: 0; display: flex;
-  justify-content: space-between; align-items: flex-start;
-  padding: 16px 20px; pointer-events: none;
+#sky,
+canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
 }
-.hud-title { display: flex; gap: 12px; align-items: center; }
-.glyph { font-size: 26px; color: #9db4ff; text-shadow: 0 0 18px #4a6bff; }
-.title { font-size: 17px; font-weight: 600; letter-spacing: 2px; }
-.sub { font-size: 12px; color: #7f86a8; font-variant-numeric: tabular-nums; }
-.hud-right { text-align: right; }
-.mood { font-size: 13px; color: #aeb6d8; text-shadow: 0 0 12px currentColor; }
-.back {
-  display: inline-block; margin-top: 6px; color: #8f9ac4; font-size: 12px;
-  text-decoration: none; border: 1px solid #2c3358; border-radius: 999px;
-  padding: 2px 12px; pointer-events: auto;
+#sky {
+  background:
+    linear-gradient(#03071255, transparent 25% 68%, #02061299),
+    url(/tide.webp) center/cover;
+  will-change: transform;
 }
-.back:hover { color: #dfe4ff; border-color: #4a5588; }
-
-.legend {
-  position: fixed; left: 20px; bottom: 16px; display: flex; gap: 14px;
-  font-size: 11px; color: #7f86a8; flex-wrap: wrap; max-width: 60vw;
+canvas {
+  cursor: grab;
 }
-.legend span { cursor: pointer; transition: opacity .18s, color .18s; }
-.legend span.off { opacity: .32; }
-.legend span:hover { color: #dfe4ff; }
-.legend .sep { width: 1px; background: #2c3358; cursor: default; }
-.legend i { display: inline-block; vertical-align: -1px; margin-right: 4px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; }
-.dot.hub { background: #ffe9a8; box-shadow: 0 0 6px #ffe9a8; }
-.dot.dust { background: #6b7398; box-shadow: 0 0 5px #6b7398; }
-.dot.cluster { background: #7ee0c8; box-shadow: 0 0 6px #7ee0c8; }
-.line { width: 16px; height: 0; border-top: 1px solid; }
-.line.sem { border-color: #a86ad8; }
-.line.turn { border-color: #d8b86a; }
-.line.seq { border-color: #4a5588; }
-.line.ent { border-color: #5a8db8; }
-.line.hub { border-color: #ffe9a8; }
-.line.dust { border-color: #3b4266; }
-.line.fact { border-color: #7ee0c8; }
-.line.mood { border-color: #ff7fa8; }
-.line.core { border-color: #ff9ad0; }
-.line.wake { border-color: #ffffff; border-style: dashed; }
-.line.dup { border-color: #4a4478; border-style: dotted; }
-
-.controls {
-  position: fixed; right: 20px; top: 62px; display: flex; gap: 8px;
+header,
+.actions,
+.brand,
+nav,
+button,
+a,
+.key {
+  display: flex;
+  align-items: center;
 }
-.controls button {
-  font: inherit; font-size: 11px; color: #8f9ac4; cursor: pointer;
-  background: #0d1122cc; border: 1px solid #2c3358; border-radius: 999px;
-  padding: 3px 12px; transition: color .18s, border-color .18s, background .18s;
+header {
+  position: fixed;
+  top: clamp(22px, 4vh, 46px);
+  left: var(--pad);
+  right: var(--pad);
+  justify-content: space-between;
+  pointer-events: none;
 }
-.controls button:hover { color: #dfe4ff; border-color: #4a5588; }
-.controls button.on { color: #0b0e1c; background: #9db4ff; border-color: #9db4ff; }
-
-.hint {
-  position: fixed; right: 20px; bottom: 16px; font-size: 11px; color: #565d80;
+.actions {
+  gap: 10px;
+  pointer-events: auto;
 }
-
-/* 星团名：由 JS 每帧投影定位。必须是 fixed + 自己消掉文档流，
-   否则它会作为普通 block 堆在左上角（曾经的 bug：标签全飘到屏幕左外）。 */
-.cluster-label {
-  position: fixed; left: 0; top: 0; pointer-events: none;
-  font-size: 11px; line-height: 1.35; letter-spacing: .5px;
-  color: #9fb4d8; white-space: nowrap;
-  text-shadow: 0 0 10px #0a1030, 0 0 4px #05060e, 0 1px 2px #000;
-  will-change: transform; z-index: 2;
+.brand {
+  gap: 14px;
+  color: #ffebc9;
 }
-.cluster-label::after {
-  content: attr(data-count); margin-left: 5px; font-size: 10px;
-  color: #4f5b80; font-variant-numeric: tabular-nums;
+h1 {
+  font:
+    500 25px/1.25 'Songti SC',
+    'STSong',
+    serif;
+  letter-spacing: 0.24em;
+  color: #fff7e8;
+  margin: 0 0 4px;
 }
-.tip {
-  position: fixed; max-width: 320px; background: #121528ee;
-  border: 1px solid #353d6e; border-radius: 10px; padding: 8px 12px;
-  font-size: 12px; color: #dfe3ff; pointer-events: none; z-index: 5;
-  box-shadow: 0 0 24px #0a1030; line-height: 1.5;
+small {
+  font-size: 9px;
+  letter-spacing: 0.22em;
+  color: var(--muted);
 }
-.tip b { color: #fff; font-weight: 600; }
-.tip .meta { color: #7f86a8; font-size: 11px; margin-top: 3px; }
+svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.55;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.brand svg {
+  width: 48px;
+  height: 48px;
+  stroke-width: 1.2;
+}
+.fill {
+  fill: currentColor;
+  stroke: none;
+}
+.glass,
+#tip {
+  background: linear-gradient(130deg, #20365370, #0b172e88), #08112080;
+  border: 1px solid var(--rim);
+  box-shadow:
+    inset 0 1px #ffffff08,
+    0 12px 46px #0003;
+  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+}
+button,
+a {
+  border: 0;
+  border-radius: 50px;
+  justify-content: center;
+  gap: 8px;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  background: none;
+  color: #d8e6f7;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+  transition:
+    background 0.18s,
+    color 0.18s;
+}
+a {
+  width: auto;
+  padding: 0 18px;
+  letter-spacing: 0.05em;
+  font-size: 13px;
+}
+button:hover,
+a:hover,
+button:focus-visible,
+a:focus-visible {
+  background: #344963cc;
+  color: white;
+}
+button[aria-pressed='true'] {
+  color: #ffe0aa;
+  background: #ffe1b51c;
+}
+nav {
+  position: fixed;
+  bottom: 5vh;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 40px;
+  padding: 5px;
+  gap: 3px;
+}
+nav button {
+  width: auto;
+  padding: 0 18px;
+  height: 38px;
+  white-space: nowrap;
+  font-size: 13px;
+  letter-spacing: 0.08em;
+}
+nav button[aria-pressed='true'] {
+  color: #111f31;
+  background: #e6eef8;
+}
+nav button:disabled {
+  opacity: 0.43;
+  cursor: default;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color);
+  box-shadow: 0 0 9px var(--color);
+  flex: none;
+}
+#controls {
+  position: fixed;
+  bottom: 5vh;
+  right: var(--pad);
+  padding: 3px;
+  border-radius: 26px;
+}
+#controls button {
+  width: 39px;
+  height: 42px;
+}
+#controls button:last-child {
+  border-top: 1px solid var(--rim);
+  border-radius: 0 0 20px 20px;
+}
+.summary {
+  position: fixed;
+  bottom: 5vh;
+  left: var(--pad);
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  pointer-events: none;
+}
+#stats b {
+  font:
+    23px Georgia,
+    serif;
+  color: #f0f5ff;
+  letter-spacing: 0.04em;
+}
+.key {
+  margin-top: 10px;
+  font-size: 11px;
+  gap: 7px;
+}
+.key i {
+  width: 20px;
+  border-top: 1.5px solid #83e5fc;
+}
+.key i + i {
+  border-top: 1.5px dashed #ffa397;
+  margin-left: 8px;
+}
+#tip,
+#notice {
+  position: fixed;
+  pointer-events: none;
+  background: #081426ec;
+  border-radius: 14px;
+  padding: 12px 16px;
+  font-size: 13px;
+  line-height: 1.7;
+  max-width: min(280px, 84vw);
+  overflow-wrap: anywhere;
+}
+#notice {
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+#find,
+aside {
+  position: fixed;
+  border-radius: 24px;
+  right: var(--pad);
+  top: calc(90px + 3vh);
+  width: min(360px, 100vw - 2 * var(--pad));
+  max-height: calc(92dvh - 100px);
+  overflow: auto;
+  padding: 24px;
+  scrollbar-width: thin;
+  background-color: #071226dc;
+}
+#find {
+  padding: 14px;
+}
+#query {
+  width: 87%;
+  padding: 12px;
+  background: none;
+  color: white;
+  border: none;
+  border-bottom: 1px solid var(--rim);
+  font: inherit;
+  outline: none;
+}
+#clear,
+#close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  font-size: 23px;
+  color: #b7c8db;
+}
+#detail {
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+#detail h2 {
+  font:
+    500 23px/1.55 'Songti SC',
+    serif;
+  margin: 16px 0;
+}
+#detail p {
+  white-space: pre-wrap;
+  color: #dce9ff;
+}
+#detail h3 {
+  font-size: 12px;
+  letter-spacing: 0.15em;
+  color: var(--muted);
+  margin: 24px 0 8px;
+}
+#detail time {
+  color: var(--muted);
+  font-size: 12px;
+  display: block;
+}
+#detail .meter {
+  display: grid;
+  grid-template-columns: 70px 1fr 42px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #c2d5e8;
+  margin: 9px 0;
+}
+.meter i {
+  background: linear-gradient(to right, #90dafa var(--pct), #ffffff19 var(--pct));
+  height: 3px;
+  border-radius: 8px;
+}
+.row {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  border-radius: 10px;
+  padding: 8px;
+  height: auto;
+  min-height: 42px;
+  font-size: 13px;
+  gap: 10px;
+}
+.row span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.row small {
+  font-size: 11px;
+  letter-spacing: 0;
+  margin-left: auto;
+  white-space: nowrap;
+}
+#results {
+  margin-top: 10px;
+  max-height: 50dvh;
+  overflow: auto;
+}
+@media (max-width: 830px) {
+  .summary {
+    bottom: calc(42px + 6vh);
+  }
+  nav {
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    gap: 0;
+  }
+  nav button {
+    padding: 0 12px;
+  }
+  #controls {
+    bottom: 88px;
+  }
+}
+@media (max-width: 560px) {
+  .brand svg {
+    width: 35px;
+    height: 35px;
+  }
+  .brand {
+    gap: 7px;
+  }
+  h1 {
+    font-size: 20px;
+  }
+  small {
+    font-size: 7px;
+  }
+  .actions {
+    gap: 6px;
+  }
+  .actions button,
+  a {
+    height: 36px;
+    width: 36px;
+    padding: 0;
+  }
+  a span {
+    display: none;
+  }
+  nav button {
+    padding: 0 clamp(7px, 2.5vw, 12px);
+    font-size: 12px;
+    gap: 5px;
+  }
+  #sky {
+    background-size: auto 100%;
+  }
+  aside {
+    top: auto;
+    bottom: 12px;
+    max-height: 48dvh;
+    padding: 20px;
+  }
+  .summary {
+    bottom: 88px;
+    font-size: 10px;
+  }
+  #stats b {
+    font-size: 19px;
+  }
+  #controls button {
+    width: 34px;
+    height: 37px;
+  }
+}

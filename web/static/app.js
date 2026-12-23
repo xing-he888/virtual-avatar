@@ -2095,9 +2095,8 @@ document.addEventListener("click", (e) => {
 });
 // 识海开在聊天窗内的嵌入式面板（2026-11-15 用户裁决：不再开独立窗口）：
 // iframe 承载 /nebula——聊天页原地不动，在途请求永远不被掐断，也没有第二
-// 个窗口要管。关闭时清掉 iframe src，three.js 的渲染循环随之停掉。
-// 2026-12-01：面板从 /sea（fact 层，7 颗星）换成 /nebula（全量经历星云，
-// 269 主星 + 122 星尘）。旧页保留在 /sea，直接改地址还能打开做对照。
+// 个窗口要管。关闭时清掉 iframe src，记忆海的渲染循环随之停止。
+// /nebula 读取活跃记忆和历史对话，旧事实视图保留在 /sea。
 const SEA_URL = "/nebula";
 function closeSea() {
   $("seaOverlay").hidden = true;

@@ -24,6 +24,8 @@ from collections import defaultdict
 
 import numpy as np
 
+from . import attribution
+
 try:
     from dh.memory.embed import make_embed_fn as _dh_make_embed_fn
 except Exception:
@@ -446,7 +448,10 @@ class DynamicMemoryV2:
         sys_prompt = (
             "你是记忆结构提取器。从用户的中文日常对话中提取结构化要素，只返回严格 JSON："
             '{"concepts":[{"name":"概念名(2-6字)","kind":"person|place|activity|habit|state|topic|context"}],'
-            '"context_tag":"情境标签(可为空)","valence":0.0,"arousal":0.3}。'
+            '"context_tag":"情境标签(可为空)","valence":0.0,"arousal":0.3,'
+            '"attribution":{"boost":["真正原因","结果"],"weaken":["被排除原因","结果"]}}。'
+            "仅当用户明确纠正同一个结果的两个原因时提供 attribution，其他情况省略。"
+            "原因和结果均须逐字摘自原话，两个结果完全相同。疑问、假设、转述不得推断。"
             "禁止编造未提及内容，概念最多4个。"
         )
         try:
@@ -460,6 +465,8 @@ class DynamicMemoryV2:
         if not m:
             return
         data = json.loads(m.group(0))
+        if not isinstance(data, dict) or not isinstance(data.get("concepts", []), list):
+            return
         concepts = [
             (str(c["name"]).strip()[:10], str(c.get("kind", "topic")).strip())
             for c in (data.get("concepts") or [])
@@ -477,10 +484,18 @@ class DynamicMemoryV2:
                     "UPDATE episodes SET context_tag=?, context_vec=? WHERE ep_id=? AND context_tag=''",
                     (ctx_tag, _to_blob(self._embed(ctx_tag)), ep_id),
                 )
+            # 归因跨度先沿用图里的概念名，避免先把“舒服”等表面词建成独立节点。
+            offline = attribution.parse(text)
+            revision = offline or attribution.from_model(text, data.get("attribution"))
             for cname, ckind in concepts:
+                if revision and cname in revision:
+                    cname = self._revision_name(cname)
                 cid = self._ensure_concept(cname, ckind, t)
                 self._add_bi_link(ep_node, f"con:{cid}", polarity=+1, rel_type="about",
                                   weight=0.82, t=t, context_tag=ctx_tag)
+            # 规则已处理的句子不再二次衰减，模型只补充更自由的措辞。
+            if revision and not offline:
+                self._apply_revision(revision, t)
             self.con.commit()
 
     def reset_session(self):
@@ -725,16 +740,23 @@ class DynamicMemoryV2:
             self._add_bi_link(ep_node, f"con:{cid}", polarity=+1, rel_type="about",
                               weight=0.80, t=t, context_tag=ctx_tag)
 
-        # 同事件内共现的实体/概念建立温和概念关联（若非冲突）
-        for i in range(len(new_cnames)):
-            for j in range(i + 1, len(new_cnames)):
-                ci, ni, ki = new_cnames[i]
-                cj, nj, kj = new_cnames[j]
+        # 纠正或询问关联时，两个词出现在同一句中不能算作正向证据。
+        revision = attribution.parse(text)
+        cooccurring = [] if revision or attribution.candidate(text) else new_cnames
+        for i in range(len(cooccurring)):
+            for j in range(i + 1, len(cooccurring)):
+                ci, ni, ki = cooccurring[i]
+                cj, nj, kj = cooccurring[j]
                 if _shared_person_surname(ni, nj):
                     # 同句出现两个同名不同身份的人 -> 立即建 diff 抑制边
                     self._add_bi_link(f"con:{ci}", f"con:{cj}", polarity=-1,
                                       rel_type="diff", weight=0.85, t=t)
                 else:
+                    # 普通共现不能重新打开已被用户明确否认的边。
+                    if self.con.execute(
+                            "SELECT 1 FROM links WHERE src_id=? AND dst_id=? AND rel_type='diff' "
+                            "AND polarity=-1 AND valid_to IS NULL", (f"con:{ci}", f"con:{cj}")).fetchone():
+                        continue
                     w_cc = 0.48 if (ki == "state" or kj == "state") else 0.36
                     self._add_bi_link(f"con:{ci}", f"con:{cj}", polarity=+1,
                                       rel_type="assoc", weight=w_cc, t=t, context_tag=ctx_tag)
@@ -803,6 +825,9 @@ class DynamicMemoryV2:
                     )
                     retro_boosted.append(old_id)
 
+        if revision:
+            self._apply_revision(revision, t)
+
         # 更新 CMR 上下文向量
         self._update_cmr(vec, rho=0.45)
         self._last_turn_t = t
@@ -824,12 +849,59 @@ class DynamicMemoryV2:
             self._ctx_vec = _norm(rho * self._ctx_vec + (1.0 - rho) * _norm(vec))
 
     # ------------------------------------------------------------------ 归因修正与否认/改口
+    def _revision_name(self, phrase):
+        """优先沿用已知概念，其次用与离线抽取相同的词表消歧。"""
+        if self.con.execute("SELECT 1 FROM concepts WHERE name=?", (phrase,)).fetchone():
+            return phrase
+        matches = [name for name, _, cues in _ABSTRACT_CUES
+                   if name == phrase or any(word in phrase for word in cues)]
+        return matches[0] if len(matches) == 1 else phrase
+
+    def _apply_revision(self, revision, t):
+        # 调用方持有引擎锁。省略结果时只接受被排除项已有的唯一状态邻居。
+        a, b = map(self._revision_name, revision[:2])
+        if a == b:
+            # 如“加班和失眠无关”，两词同属高压疲惫，但不能生成自环。
+            a, b = revision.cause, revision.excluded
+        if revision.effect is None:
+            self._ensure_concept(a, "topic", t)
+            self._ensure_concept(b, "topic", t)
+            self.deny_link(a, b, t)
+            return
+        if revision.effect:
+            state = self._revision_name(revision.effect)
+        else:
+            states = self.con.execute(
+                "SELECT DISTINCT d.name FROM concepts c JOIN links l ON l.src_id='con:'||c.con_id "
+                "JOIN concepts d ON l.dst_id='con:'||d.con_id WHERE c.name=? AND d.kind='state' "
+                "AND l.polarity=1 AND l.valid_to IS NULL AND l.weight>=0.05 LIMIT 2", (b,)).fetchall()
+            if len(states) != 1:
+                return
+            state = states[0][0]
+        if state in (a, b):
+            a, b, state = revision
+            if not state or state in (a, b):
+                return
+        # 后台旧答复不得覆盖更新的归因或否认。
+        if self.con.execute(
+                "SELECT 1 FROM concepts c JOIN links l ON l.src_id='con:'||c.con_id "
+                "JOIN concepts d ON l.dst_id='con:'||d.con_id WHERE c.name=? AND d.name IN (?,?) "
+                "AND (l.last_t>? OR (l.last_t=? AND l.rel_type='causal' AND d.name=?)) LIMIT 1",
+                (state, a, b, t, t, a)).fetchone():
+            return
+        self.revise_attribution((a, state), (b, state), t)
+
     def revise_attribution(self, boost_concepts, weaken_concepts, t):
         """动态归因修正：如用户说“舒服多了主要是因为你陪我，不是因为画画”（线程安全）。"""
         with self._lock:
             a_id = self._ensure_concept(boost_concepts[0], "topic", t)
             b_id = self._ensure_concept(boost_concepts[1], "state", t)
-            self._add_bi_link(f"con:{a_id}", f"con:{b_id}", polarity=+1,
+            # 新的明确归因可推翻此前的否认。
+            na, nb = f"con:{a_id}", f"con:{b_id}"
+            self.con.execute(
+                "UPDATE links SET valid_to=? WHERE rel_type='diff' AND valid_to IS NULL AND "
+                "((src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?))", (t, na, nb, nb, na))
+            self._add_bi_link(na, nb, polarity=+1,
                               rel_type="causal", weight=0.88, t=t)
 
             c_row = self.con.execute("SELECT con_id FROM concepts WHERE name=?", (weaken_concepts[0],)).fetchone()

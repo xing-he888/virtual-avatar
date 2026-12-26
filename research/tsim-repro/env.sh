@@ -1,0 +1,6 @@
+W=$PWD
+R=$(cd ../.. && pwd)
+D=$R/data/tsim
+T=$D/src/tsim_reference
+P=$R/.venv/bin/python
+export PYTHONPATH=$D/packages:$T HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 ANONYMIZED_TELEMETRY=False TSIM_CHROMA_EPHEMERAL=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4

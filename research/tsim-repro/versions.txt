@@ -1,0 +1,9 @@
+3.13.18 (main, Oct 25 2026, 18:31:23) [Clang 21.0.0 (clang-2100.3.34.2)]
+sentence-transformers 3.4.1
+torch 2.15.0
+transformers 4.51.3
+numpy 1.26.4
+scikit-learn 1.9.1
+chromadb 0.6.3
+chroma-hnswlib 0.7.6
+pyarrow 18.1.0

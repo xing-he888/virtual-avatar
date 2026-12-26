@@ -1,0 +1,4 @@
+batch_0001 Counter({'q_words': 68379, 'snippets': 799, 'contained': 799, 'identical': 791, 'covered': 563, 'questions': 563})
+batch_0002 Counter({'q_words': 81664, 'snippets': 1068, 'contained': 1068, 'identical': 1008, 'covered': 741, 'questions': 741})
+batch_0003 Counter({'q_words': 90995, 'snippets': 1282, 'contained': 1282, 'identical': 1126, 'covered': 877, 'questions': 877})
+batch_0004 Counter({'q_words': 79079, 'snippets': 1197, 'contained': 1197, 'identical': 1027, 'covered': 819, 'questions': 819})

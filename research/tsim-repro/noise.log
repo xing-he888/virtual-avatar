@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "noise_profile": "paper-exact",
+  "license": "ODC-BY-1.0 for the locally reconstructed WildChat-derived portion; CC-BY-4.0 for the first-party seed",
+  "source": {
+    "first_party_seed": "paper_seed_first_party.jsonl",
+    "wildchat_dataset": "allenai/WildChat",
+    "wildchat_revision": "f66566ceaaeb619dd98ffb0f3bf3ce1f86775ac4",
+    "wildchat_source_files": [
+      "wild.parquet"
+    ],
+    "wildchat_source_sha256": "D42159F2CC33B6C90AA5CA429AA625CFF5ED7C72D6C66A64993957FA9444B48E",
+    "accepted_wildchat_rows": 168,
+    "accepted_wildchat_turns": 852
+  },
+  "processing": {
+    "english_only": true,
+    "source_order": true,
+    "max_chars_per_turn": 1600,
+    "target_estimated_tokens": 128000,
+    "frozen_block_boundaries": "paper_split_boundaries.json",
+    "upstream_metadata_retained": false
+  },
+  "verification": {
+    "turns": 3353,
+    "estimated_tokens": 128937,
+    "blocks": 258,
+    "noise_py_sha256": "EA87DA5B80916FCF8BC475B27D366EDF45AF96A02EA7D3F59AC33BEBAF1430FF",
+    "processed_noise_py_sha256": "04D4DCE5CF93C69384BACB3D0416BBDDC0932A18746EC750F949145A0DE94C01"
+  }
+}
